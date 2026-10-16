@@ -271,15 +271,29 @@ def check_outgoing_price_paths(repo_root: str | None = None) -> tuple[bool, str]
     """
     root = repo_root or ROOT
     required_functions: dict[str, list[str]] = {
-        "fyers_client.py": ["place_buy_stop", "place_buy_gtt", "place_sell_stop", "modify_order"],
+        "fyers_client.py": [
+            "place_buy_stop",
+            "place_buy_gtt",
+            "place_sell_gtt",
+            "place_sell_stop",
+            "modify_order",
+            "modify_gtt_order",
+            "replace_sell_stop",
+        ],
         "broker.py": [
             "PaperBroker._place_stop",
             "PaperBroker.place_buy_stop",
             "PaperBroker.place_sell_stop",
+            "PaperBroker.place_buy_gtt",
+            "PaperBroker.place_sell_gtt",
             "PaperBroker.modify_stop",
             "PaperBroker.modify_stop_qty",
+            "PaperBroker.replace_stop",
             "LiveBroker.place_buy_stop",
+            "LiveBroker.place_buy_gtt",
+            "LiveBroker.place_sell_gtt",
             "LiveBroker.place_sell_stop",
+            "LiveBroker.replace_stop",
             "LiveBroker.modify_stop",
             "LiveBroker.modify_stop_qty",
         ],

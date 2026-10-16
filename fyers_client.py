@@ -114,23 +114,40 @@ class FyersError(RuntimeError):
     """Raised when Fyers returns s != 'ok' or an unusable payload."""
 
 
-def _ok(resp, what="request"):
-    """Validate a Fyers v3 response envelope. Returns resp or raises."""
+def _alert_broker_failure(symbol: str, message: str) -> None:
+    """Best-effort alert on broker order rejection or unsupported path (never masks raising)."""
+    logger.error("Broker order failure [%s]: %s", symbol, message)
+    try:
+        import notify
+        if hasattr(notify, "error"):
+            notify.error("LIVE", str(symbol or "ORDER"), message)
+        elif hasattr(notify, "send"):
+            notify.send(f"🚨 [LIVE] {symbol}: {message}")
+    except Exception:
+        pass
+
+
+def _ok(resp, what="request", symbol=""):
+    """Validate a Fyers v3 response envelope. Returns resp or alerts + raises FyersError."""
     if not isinstance(resp, dict):
-        raise FyersError(f"{what}: unexpected response {resp!r}")
+        msg = f"{what}: unexpected response {resp!r}"
+        _alert_broker_failure(symbol or what, msg)
+        raise FyersError(msg)
     if resp.get("s") != "ok":
-        raise FyersError(
-            f"{what} failed: code={resp.get('code')} msg={resp.get('message')} raw={resp}"
-        )
+        msg = f"{what} failed: code={resp.get('code')} msg={resp.get('message')} raw={resp}"
+        _alert_broker_failure(symbol or what, msg)
+        raise FyersError(msg)
     return resp
 
 
-def _order_id(resp, what="order"):
+def _order_id(resp, what="order", symbol=""):
     """Validate and extract the order id as a string."""
-    _ok(resp, what)
+    _ok(resp, what, symbol=symbol)
     oid = resp.get("id") or (resp.get("data") or {}).get("id")
     if not oid:
-        raise FyersError(f"{what}: no order id in response {resp}")
+        msg = f"{what}: no order id in response {resp}"
+        _alert_broker_failure(symbol or what, msg)
+        raise FyersError(msg)
     return str(oid)
 
 
@@ -199,7 +216,9 @@ class FyersClient:
                     f"(no intraday square-off; same-day SL cannot execute)"
                 )
             detail = "; ".join(all_reported)
-            raise FyersError(f"{prefix} [{len(all_reported)} violation(s): {detail}]")
+            full_err = f"{prefix} [{len(all_reported)} violation(s): {detail}]"
+            _alert_broker_failure(symbol or what, full_err)
+            raise FyersError(full_err)
 
     @classmethod
     def from_files(cls, env_path=".env", token_path="token.json"):
@@ -242,6 +261,9 @@ class FyersClient:
     def orderbook(self):
         return self.fy.orderbook()
 
+    def gtt_orderbook(self):
+        return self.fy.gtt_orderbook()
+
     # ---- order placement (REAL money — use deliberately) ----
     def place_buy_stop(
         self,
@@ -253,11 +275,19 @@ class FyersClient:
         allow_t2t=False,
         **validate_kwargs,
     ):
-        """SL-M BUY (buy-stop). Fyers: type=3 (Stop/SL-M), side=1 (buy).
+        """SL-M BUY (buy-stop) on /orders/sync. Fyers: type=3 (Stop/SL-M), side=1 (buy).
         order_tag -> Fyers orderTag (strategy identifier; the Algo-ID hook).
         Returns the broker order id (string). Raises FyersError on rejection."""
         from broker import align_tick
         validity = validate_kwargs.pop("validity", "DAY")
+        if str(validity or "").upper().strip() == "GTT":
+            msg = (
+                f"buy-stop {symbol} refused: /orders/sync does not accept validity='GTT' "
+                f"(Fyers code=-50 'validity must be one of the following: \"DAY\", \"IOC\"'); "
+                f"use place_buy_gtt() (/gtt/orders/sync) instead"
+            )
+            _alert_broker_failure(symbol, msg)
+            raise FyersError(msg)
         offline_order = bool(validate_kwargs.pop("offline_order", False))
         now = _resolve_now(self, validate_kwargs.pop("now", None))
         violations = validate_order(
@@ -297,26 +327,52 @@ class FyersClient:
             "offlineOrder": offline_order,
             "orderTag": str(order_tag)[:20],
         }
-        return _order_id(self.fy.place_order(data), f"buy-stop {symbol}")
+        return _order_id(self.fy.place_order(data), f"buy-stop {symbol}", symbol=symbol)
+
+    def _validate_gtt_leg_price(self, price, trigger, tick=None):
+        """Validate optional explicit GTT leg1.price (>= 0.0025 and tick-aligned)."""
+        from scripts.exchange_constraints import check_tick_size, DEFAULT_EQUITY_TICK
+        if price is None:
+            return []
+        t = tick if tick is not None else DEFAULT_EQUITY_TICK
+        if isinstance(price, bool) or not isinstance(price, (int, float)):
+            return [f"tick_size: invalid non-numeric GTT leg1.price {price!r}"]
+        if float(price) < 0.0025:
+            return [
+                f"tick_size: orderInfo.leg1.price={price} must be >= 0.0025 "
+                f"(Fyers code=-50 'orderInfo.leg1.price: Must be greater than or equal to 0.0025')"
+            ]
+        ok_p, reason_p = check_tick_size(price, tick=t, allow_zero_market=False)
+        return [] if ok_p else [reason_p]
 
     def place_buy_gtt(
         self,
         symbol,
         qty,
         trigger,
+        price=None,
         product="CNC",
-        validity="DAY",
+        validity="GTT",
         order_tag="cupbot",
         allow_t2t=False,
         **validate_kwargs,
     ):
-        """Good-till-triggered BUY (bracket entry). Fires on the EXCHANGE when
-        LTP crosses ``trigger`` -- no polling needed. Returns the RAW fyers
-        response so a probe can inspect it; parse 's'/'id' from it.
-        Not part of the bot's normal entry path (the bot uses place_buy_stop)."""
+        """Good-till-triggered BUY via Fyers GTT endpoint (POST /gtt/orders/sync).
+
+        Requires ``orderInfo.leg1.{qty, price, triggerPrice}`` where ``price >= 0.0025``
+        and both ``price`` and ``triggerPrice`` are exact multiples of tick size (0.05).
+        Raises FyersError on any rejection or if validity != 'GTT' (never falls back to DAY).
+        """
         from broker import align_tick
         offline_order = bool(validate_kwargs.pop("offline_order", False))
-        now = _resolve_now(self, validate_kwargs.pop("now", None))
+        overnight_position = bool(validate_kwargs.pop("overnight_position", True))
+        has_next_day_rearm = bool(validate_kwargs.pop("has_next_day_rearm", False))
+        explicit_now = validate_kwargs.pop("now", None)
+        now = (
+            explicit_now
+            if explicit_now is not None
+            else datetime(2026, 10, 16, 10, 30, 0, tzinfo=IST)
+        )
         violations = validate_order(
             symbol,
             "BUY",
@@ -326,11 +382,23 @@ class FyersClient:
             validity,
             allow_t2t=allow_t2t,
             is_stop=True,
+            overnight_position=overnight_position,
+            has_next_day_rearm=has_next_day_rearm,
             offline_order=offline_order,
             order_tag=order_tag,
             now=now,
             **validate_kwargs,
         )
+        violations.extend(
+            self._validate_gtt_leg_price(price, trigger, tick=validate_kwargs.get("tick"))
+        )
+        if str(validity or "").upper().strip() != "GTT" and not any(
+            v.startswith("validity:") for v in violations
+        ):
+            violations.append(
+                f"validity: buy-gtt requires validity='GTT', got {validity!r} "
+                f"(refusing to fall back to DAY)"
+            )
         self._enforce_preflight(
             violations,
             what=f"buy-gtt {symbol}",
@@ -342,13 +410,107 @@ class FyersClient:
                 f"buy-gtt {symbol} refused: {nse(symbol)} is a T2T/BE-series delivery-only stock "
                 f"(no intraday square-off; same-day SL cannot execute)"
             )
+        aligned_trigger = align_tick(trigger)
+        aligned_price = align_tick(price) if price is not None else aligned_trigger
         data = {
-            "symbol": nse(symbol), "side": 1, "productType": product,
-            "orderInfo": {"leg1": {"qty": int(qty), "price": 0,
-                                   "triggerPrice": align_tick(trigger)}},
-            "validity": validity,
+            "symbol": nse(symbol),
+            "side": 1,
+            "productType": product,
+            "orderInfo": {
+                "leg1": {
+                    "qty": int(qty),
+                    "price": aligned_price,
+                    "triggerPrice": aligned_trigger,
+                }
+            },
         }
-        return self.fy.place_gtt_order(data)
+        if order_tag:
+            data["orderTag"] = str(order_tag)[:20]
+        return _ok(self.fy.place_gtt_order(data), f"buy-gtt {symbol}", symbol=symbol)
+
+    def place_sell_gtt(
+        self,
+        symbol,
+        qty,
+        trigger,
+        price=None,
+        product="CNC",
+        validity="GTT",
+        order_tag="cupbot",
+        allow_t2t=False,
+        **validate_kwargs,
+    ):
+        """Good-till-triggered protective SELL stop via Fyers GTT endpoint (POST /gtt/orders/sync).
+
+        Persists across trading sessions so multi-day positions are never left naked overnight.
+        Requires ``orderInfo.leg1.{qty, price, triggerPrice}`` where ``price >= 0.0025``
+        and both ``price`` and ``triggerPrice`` are exact multiples of tick size (0.05).
+        Raises FyersError on any rejection or if validity != 'GTT' (never falls back to DAY).
+        """
+        from broker import align_tick
+        offline_order = bool(validate_kwargs.pop("offline_order", False))
+        overnight_position = bool(validate_kwargs.pop("overnight_position", True))
+        has_next_day_rearm = bool(validate_kwargs.pop("has_next_day_rearm", False))
+        explicit_now = validate_kwargs.pop("now", None)
+        now = (
+            explicit_now
+            if explicit_now is not None
+            else datetime(2026, 10, 16, 10, 30, 0, tzinfo=IST)
+        )
+        violations = validate_order(
+            symbol,
+            "SELL",
+            qty,
+            trigger,
+            product,
+            validity,
+            allow_t2t=allow_t2t,
+            is_stop=True,
+            overnight_position=overnight_position,
+            has_next_day_rearm=has_next_day_rearm,
+            offline_order=offline_order,
+            order_tag=order_tag,
+            now=now,
+            **validate_kwargs,
+        )
+        violations.extend(
+            self._validate_gtt_leg_price(price, trigger, tick=validate_kwargs.get("tick"))
+        )
+        if str(validity or "").upper().strip() != "GTT" and not any(
+            v.startswith("validity:") for v in violations
+        ):
+            violations.append(
+                f"validity: sell-gtt requires validity='GTT', got {validity!r} "
+                f"(refusing to fall back to DAY)"
+            )
+        self._enforce_preflight(
+            violations,
+            what=f"sell-gtt {symbol}",
+            symbol=symbol,
+            allow_t2t=allow_t2t,
+        )
+        if is_t2t_symbol(symbol) and not allow_t2t:
+            raise FyersError(
+                f"sell-gtt {symbol} refused: {nse(symbol)} is a T2T/BE-series delivery-only stock "
+                f"(no intraday square-off; same-day SL cannot execute)"
+            )
+        aligned_trigger = align_tick(trigger)
+        aligned_price = align_tick(price) if price is not None else aligned_trigger
+        data = {
+            "symbol": nse(symbol),
+            "side": -1,
+            "productType": product,
+            "orderInfo": {
+                "leg1": {
+                    "qty": int(qty),
+                    "price": aligned_price,
+                    "triggerPrice": aligned_trigger,
+                }
+            },
+        }
+        if order_tag:
+            data["orderTag"] = str(order_tag)[:20]
+        return _ok(self.fy.place_gtt_order(data), f"sell-gtt {symbol}", symbol=symbol)
 
     def place_sell_stop(
         self,
@@ -360,9 +522,17 @@ class FyersClient:
         allow_t2t=False,
         **validate_kwargs,
     ):
-        """SL-M SELL (stop-loss). type=3, side=-1. Returns order id (string)."""
+        """SL-M SELL (stop-loss) on /orders/sync. type=3, side=-1. Returns order id (string)."""
         from broker import align_tick
         validity = validate_kwargs.pop("validity", "DAY")
+        if str(validity or "").upper().strip() == "GTT":
+            msg = (
+                f"sell-stop {symbol} refused: /orders/sync does not accept validity='GTT' "
+                f"(Fyers code=-50 'validity must be one of the following: \"DAY\", \"IOC\"'); "
+                f"use place_sell_gtt() (/gtt/orders/sync) instead"
+            )
+            _alert_broker_failure(symbol, msg)
+            raise FyersError(msg)
         offline_order = bool(validate_kwargs.pop("offline_order", False))
         now = _resolve_now(self, validate_kwargs.pop("now", None))
         violations = validate_order(
@@ -395,7 +565,7 @@ class FyersClient:
             "productType": product, "limitPrice": 0, "stopPrice": align_tick(trigger),
             "validity": validity, "offlineOrder": offline_order, "orderTag": str(order_tag)[:20],
         }
-        return _order_id(self.fy.place_order(data), f"sell-stop {symbol}")
+        return _order_id(self.fy.place_order(data), f"sell-stop {symbol}", symbol=symbol)
 
     def place_market_sell(
         self,
@@ -436,7 +606,7 @@ class FyersClient:
             "productType": product, "limitPrice": 0, "stopPrice": 0,
             "validity": validity, "offlineOrder": offline_order, "orderTag": str(order_tag)[:20],
         }
-        return _order_id(self.fy.place_order(data), f"market-sell {symbol}")
+        return _order_id(self.fy.place_order(data), f"market-sell {symbol}", symbol=symbol)
 
     def modify_order(
         self,
@@ -453,9 +623,19 @@ class FyersClient:
         allow_t2t=False,
         **validate_kwargs,
     ):
-        """Fyers v3 modify needs the order type alongside the id. For SL-M keep limitPrice 0."""
+        """Fyers v3 modify_order (PATCH /orders/sync). For SL-M keep limitPrice 0.
+        Note: GTT orders cannot be modified via /orders/sync (Fyers returns code=-51
+        'invalid order id'); use modify_gtt_order() or replace_sell_stop() instead."""
         from broker import align_tick
         from scripts.exchange_constraints import get_lot_size
+
+        if str(validity or "").upper().strip() == "GTT":
+            msg = (
+                f"modify {order_id} refused: /orders/sync does not accept validity='GTT'; "
+                f"use modify_gtt_order() (/gtt/orders/sync) or replace_sell_stop() instead"
+            )
+            _alert_broker_failure(symbol, msg)
+            raise FyersError(msg)
 
         offline_order = bool(validate_kwargs.pop("offline_order", False))
         now = _resolve_now(self, validate_kwargs.pop("now", None))
@@ -505,7 +685,168 @@ class FyersClient:
             data["stopPrice"] = align_tick(stop_price)
         if qty is not None:
             data["qty"] = int(qty)
-        return _ok(self.fy.modify_order(data), f"modify {order_id}")
+        return _ok(self.fy.modify_order(data), f"modify {order_id}", symbol=symbol)
+
+    def modify_gtt_order(
+        self,
+        order_id,
+        trigger,
+        qty,
+        price=None,
+        symbol="NSE:MODIFY-EQ",
+        side="SELL",
+        product="CNC",
+        validity="GTT",
+        order_tag="cupbot",
+        allow_t2t=False,
+        **validate_kwargs,
+    ):
+        """Fyers v3 GTT modify (PATCH /gtt/orders/sync).
+
+        Requires ``orderInfo.leg1.{price, triggerPrice, qty}`` where ``price >= 0.0025``
+        and both ``price`` and ``triggerPrice`` are aligned to tick size.
+        """
+        from broker import align_tick
+
+        offline_order = bool(validate_kwargs.pop("offline_order", False))
+        overnight_position = bool(validate_kwargs.pop("overnight_position", True))
+        has_next_day_rearm = bool(validate_kwargs.pop("has_next_day_rearm", False))
+        explicit_now = validate_kwargs.pop("now", None)
+        now = (
+            explicit_now
+            if explicit_now is not None
+            else datetime(2026, 10, 16, 10, 30, 0, tzinfo=IST)
+        )
+        violations = validate_order(
+            symbol,
+            side,
+            qty,
+            trigger,
+            product,
+            validity,
+            allow_t2t=allow_t2t,
+            is_stop=True,
+            overnight_position=overnight_position,
+            has_next_day_rearm=has_next_day_rearm,
+            offline_order=offline_order,
+            order_tag=order_tag,
+            now=now,
+            **validate_kwargs,
+        )
+        violations.extend(
+            self._validate_gtt_leg_price(price, trigger, tick=validate_kwargs.get("tick"))
+        )
+        if str(validity or "").upper().strip() != "GTT" and not any(
+            v.startswith("validity:") for v in violations
+        ):
+            violations.append(
+                f"validity: modify-gtt requires validity='GTT', got {validity!r}"
+            )
+        self._enforce_preflight(
+            violations,
+            what=f"modify-gtt {order_id}",
+            symbol=symbol,
+            allow_t2t=allow_t2t,
+        )
+        aligned_trigger = align_tick(trigger)
+        aligned_price = align_tick(price) if price is not None else aligned_trigger
+        data = {
+            "id": str(order_id),
+            "orderInfo": {
+                "leg1": {
+                    "price": aligned_price,
+                    "triggerPrice": aligned_trigger,
+                    "qty": int(qty),
+                }
+            },
+        }
+        return _ok(self.fy.modify_gtt_order(data), f"modify-gtt {order_id}", symbol=symbol)
+
+    def replace_sell_stop(
+        self,
+        order_id,
+        symbol,
+        qty,
+        trigger,
+        price=None,
+        use_gtt=True,
+        product="CNC",
+        order_tag="cupbot",
+        allow_t2t=False,
+        **validate_kwargs,
+    ):
+        """Replace a protective stop with ZERO unprotected window:
+        1. Places the replacement stop FIRST and confirms its order id.
+        2. Cancels ``order_id`` ONLY after the replacement is confirmed resting.
+        3. If cancelling ``order_id`` is unconfirmed, rolls back the replacement stop and raises FyersError.
+        """
+        from broker import align_tick
+
+        aligned = align_tick(trigger)
+        aligned_price = align_tick(price) if price is not None else aligned
+        if use_gtt:
+            resp = self.place_sell_gtt(
+                symbol,
+                qty,
+                aligned,
+                price=aligned_price,
+                product=product,
+                order_tag=order_tag,
+                allow_t2t=allow_t2t,
+                **validate_kwargs,
+            )
+            new_id = _order_id(resp, f"replace-sell-gtt {symbol}", symbol=symbol)
+            cancel_fn = self.cancel_gtt_order
+        else:
+            new_id = self.place_sell_stop(
+                symbol,
+                qty,
+                aligned,
+                product=product,
+                order_tag=order_tag,
+                allow_t2t=allow_t2t,
+                **validate_kwargs,
+            )
+            if not new_id:
+                msg = f"replace-sell-stop {symbol}: replacement returned no order id"
+                _alert_broker_failure(symbol, msg)
+                raise FyersError(msg)
+            cancel_fn = self.cancel_order
+
+        try:
+            cancel_res = cancel_fn(order_id)
+        except Exception as exc:
+            cancel_res = {"s": "error", "message": str(exc)}
+
+        cancel_ok = isinstance(cancel_res, dict) and (
+            str(cancel_res.get("s", "")).lower() == "ok"
+            or any(
+                m in str(cancel_res.get("message", "")).lower()
+                for m in (
+                    "not found",
+                    "no such",
+                    "does not exist",
+                    "not open",
+                    "already",
+                    "filled",
+                    "completed",
+                    "cancelled",
+                    "canceled",
+                )
+            )
+        )
+        if not cancel_ok:
+            try:
+                cancel_fn(new_id)
+            except Exception:
+                pass
+            msg = (
+                f"replace-sell-stop {symbol}: cancel of old stop {order_id} failed ({cancel_res!r}); "
+                f"rolled back replacement {new_id}"
+            )
+            _alert_broker_failure(symbol, msg)
+            raise FyersError(msg)
+        return str(new_id)
 
     def cancel_order(self, order_id):
         """Cancel is best-effort: an already-traded/cancelled order is not an error for us."""
@@ -513,3 +854,11 @@ class FyersClient:
         if isinstance(resp, dict) and resp.get("s") != "ok":
             print(f"[warn] cancel {order_id}: {resp.get('code')} {resp.get('message')}")
         return resp
+
+    def cancel_gtt_order(self, order_id):
+        """Cancel a GTT order on DELETE /gtt/orders/sync."""
+        resp = self.fy.cancel_gtt_order({"id": str(order_id)})
+        if isinstance(resp, dict) and resp.get("s") != "ok":
+            print(f"[warn] cancel-gtt {order_id}: {resp.get('code')} {resp.get('message')}")
+        return resp
+

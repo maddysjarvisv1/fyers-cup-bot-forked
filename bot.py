@@ -24,6 +24,11 @@ import cup_sl_engine as sl
 from broker import PaperBroker, align_tick
 
 NEAR_PCT = 0.01   # arm a buy-stop only within 1% of the rim
+# Rejected arm attempts allowed per symbol per day. A rejected placement leaves no
+# trace in _in_flight/_traded_today, so without this cap the bot re-tries the same
+# rejected buy-stop every cycle until the session ends (seen 2026-11-05: repeated
+# -99 Margin Shortfall attempts). Owner instruction 2026-11-05: stop after 3.
+ARM_FAIL_LIMIT = 3
 IST = timezone(timedelta(hours=5, minutes=30))   # India has no DST
 
 # Number of consecutive cycles a position must be absent from positions()
@@ -129,6 +134,9 @@ class CupBot:
         # Per-(day, symbol) dedupe for gap-up missed entries and already-traded symbols.
         self._missed_today = set()
         self._traded_today = set()
+        # (day, SYM) -> rejected arm attempts today (see ARM_FAIL_LIMIT). Persisted
+        # for the day so a same-day restart does not restart the hammering.
+        self._arm_fails = {}
         self.day = _today()
         self._last_clock_day = self.day
         if os.path.exists(state_path):
@@ -136,10 +144,13 @@ class CupBot:
             self.day = blob.pop("_day", self.day)
             missed_raw = blob.pop("_missed_today", [])
             traded_raw = blob.pop("_traded_today", [])
+            fails_raw = blob.pop("_arm_fails_today", {})
             self.pos_state = blob
             if self.day == _today():
                 self._missed_today = {(self.day, str(s).upper()) for s in missed_raw}
                 self._traded_today = {(self.day, str(s).upper()) for s in traded_raw}
+                self._arm_fails = {(self.day, str(s).upper()): int(n)
+                                   for s, n in fails_raw.items()}
         if self.day != _today():
             # DAY-validity stops died at the close. Forget the ids; the exit-pass
             # self-heal (and, in LIVE, _reconcile_live) re-places them.
@@ -147,6 +158,7 @@ class CupBot:
                 ps["sell_stop_id"] = None
             self._missed_today.clear()
             self._traded_today.clear()
+            self._arm_fails.clear()
             self.day = _today()
             self._last_clock_day = self.day
             log("  new trading day — stored stop ids cleared, stops will be re-placed")
@@ -214,6 +226,10 @@ class CupBot:
         traded_for_day = sorted(s for d, s in self._traded_today if d == self.day)
         if traded_for_day:
             blob["_traded_today"] = traded_for_day
+        fails_for_day = {s: n for (d, s), n in self._arm_fails.items()
+                         if d == self.day and n}
+        if fails_for_day:
+            blob["_arm_fails_today"] = fails_for_day
         json.dump(blob, open(self.state_path, "w"), indent=2)
 
     def _syms(self):
@@ -232,6 +248,7 @@ class CupBot:
                     ps["sell_stop_id"] = None
                 self._missed_today.clear()
                 self._traded_today.clear()
+                self._arm_fails.clear()
                 self.day = now_day
                 self._last_clock_day = now_day
             prices = self.price_source(self._syms())
@@ -482,6 +499,9 @@ class CupBot:
             return
         if (self.day, sym_u) in self._missed_today or (self.day, sym_u) in self._traded_today:
             return
+        if self._arm_fails.get((self.day, sym_u), 0) >= ARM_FAIL_LIMIT:
+            # Already rejected ARM_FAIL_LIMIT times today — stop hammering the broker.
+            return
         if w.get("valid_until") and str(w["valid_until"]) < self.day:
             return   # momentum row expired: a breakout level is only good for its next session
         ltp = prices.get(sym)
@@ -501,8 +521,16 @@ class CupBot:
             sid = self._place_buy(sym, qty, trig)
         except LiveOrderError as e:
             # A failed arm must not block the symbol, nor fire a false ARMED alert.
-            log(f"  ARM   {sym}: buy-stop rejected: {e}")
+            # Count it: a rejection leaves no other trace, so without the count the
+            # scan re-tries the identical order every cycle (ARM_FAIL_LIMIT caps it).
+            key = (self.day, sym_u)
+            n = self._arm_fails.get(key, 0) + 1
+            self._arm_fails[key] = n
+            log(f"  ARM   {sym}: buy-stop rejected ({n}/{ARM_FAIL_LIMIT}): {e}")
             self._alert("error", sym, f"buy-stop rejected: {e}")
+            if n >= ARM_FAIL_LIMIT:
+                log(f"  ARM   {sym}: {n} rejections — limit reached, no further attempts today")
+                self._alert("error", sym, f"{n} arm rejections — giving up for today")
             return
         self._in_flight.add(sym)
         if self.verbose:

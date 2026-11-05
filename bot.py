@@ -149,6 +149,12 @@ class CupBot:
         # straight back to the cap instead of getting a fresh 3 tries (no re-hammering).
         self._arm_lift_used = {}
         self._funds_cache = (0.0, None)   # (monotonic_ts, available ₹)
+        # (day, SYM) -> {"since": wall-clock, "need": ₹, "headroom": ₹} for a cup that
+        # wanted to enter but the ₹50k cup budget had no room. Owner 2026-11-05: do NOT
+        # arm when the budget is spent — record it as MISSED and report it, deterministically.
+        self._budget_missed = {}
+        # (day, SYM) -> wall-clock time the funds block started (for repeat + ack logic).
+        self._arm_fail_since = {}
         self.day = _today()
         self._last_clock_day = self.day
         if os.path.exists(state_path):
@@ -173,6 +179,8 @@ class CupBot:
             self._arm_fails.clear()
             self._arm_fail_avail.clear()
             self._arm_lift_used.clear()
+            self._arm_fail_since.clear()
+            self._budget_missed.clear()
             self.day = _today()
             self._last_clock_day = self.day
             log("  new trading day — stored stop ids cleared, stops will be re-placed")
@@ -265,6 +273,8 @@ class CupBot:
                 self._arm_fails.clear()
                 self._arm_fail_avail.clear()
                 self._arm_lift_used.clear()
+                self._arm_fail_since.clear()
+                self._budget_missed.clear()
                 self.day = now_day
                 self._last_clock_day = now_day
             prices = self.price_source(self._syms())
@@ -514,24 +524,76 @@ class CupBot:
         self._funds_cache = (now, val)
         return val
 
+    ACK_PATH = "blocked_ack.txt"   # owner acknowledgement for the current block(s)
+
+    def _ack_ts(self):
+        """Wall-clock time of the owner's last acknowledgement (0.0 when never acked).
+
+        Owner rule 2026-11-05: the 2-minute repeat runs until the block is FIXED or he
+        ACKNOWLEDGES it. Writing this file is the acknowledgement — plain logic, no AI.
+        """
+        try:
+            with open(self.ACK_PATH) as f:
+                return float((f.read() or "0").strip() or 0)
+        except Exception:
+            return 0.0
+
+    def acknowledge_blocks(self):
+        """Acknowledge every block that exists right now, so they stop repeating."""
+        with open(self.ACK_PATH, "w") as f:
+            f.write(repr(time.time()))
+        return self._ack_ts()
+
+    def has_open_blocks(self):
+        """Cheap 'is anything blocked?' check — no broker calls, no prices.
+
+        Used by run.py so the loop only asks for a funds snapshot (an API call) while
+        there is genuinely something to report.
+        """
+        ack = self._ack_ts()
+        for (d, s), n in self._arm_fails.items():
+            if d == self.day and n >= ARM_FAIL_LIMIT:
+                if not (0.0 < self._arm_fail_since.get((d, s), 0.0) <= ack):
+                    return True
+        for (d, s), b in self._budget_missed.items():
+            if d == self.day and not (0.0 < (b.get("since") or 0.0) <= ack):
+                return True
+        return False
+
     def funds_snapshot(self):
-        """Status + impact for the periodic Telegram report (see run.py)."""
+        """Status + impact for the Telegram report.
+
+        'blocks' holds ONLY unresolved, unacknowledged blocks. Empty dict == nothing worth
+        telling the owner, which is what keeps the channel quiet when everything is fine.
+        """
         avail = self._available_funds()
         deployed = self._deployed_notional()
         budget = self.capital_budget
-        blocked = {}
+        ack = self._ack_ts()
+        blocks = {}
         for w in self.watchlist:
             s = str(w["symbol"]).upper()
-            if self._arm_fails.get((self.day, s), 0) >= ARM_FAIL_LIMIT:
-                need = align_tick(float(w["trigger"])) * int(w["qty"])
-                blocked[s] = {"need": need, "at_rejection": self._arm_fail_avail.get((self.day, s))}
+            need = align_tick(float(w["trigger"])) * int(w["qty"])
+            key = (self.day, s)
+            if self._arm_fails.get(key, 0) >= ARM_FAIL_LIMIT:
+                blocks[s] = {"reason": "funds", "need": need,
+                             "at_rejection": self._arm_fail_avail.get(key),
+                             "since": self._arm_fail_since.get(key, 0.0)}
+            elif key in self._budget_missed:
+                b = self._budget_missed[key]
+                blocks[s] = {"reason": "budget", "need": need,
+                             "headroom": b.get("headroom"),
+                             "since": b.get("since", 0.0)}
+        for b in blocks.values():
+            b["acknowledged"] = 0.0 < (b.get("since") or 0.0) <= ack
         return {
             "available": avail,
             "deployed": deployed,
             "budget": budget,
             "headroom": (budget - deployed) if budget else None,
             "armed": sorted(self._in_flight),
-            "blocked": blocked,
+            "blocks": {s: b for s, b in blocks.items() if not b["acknowledged"]},
+            "all_blocks": blocks,
             "held": sorted(self.pos_state),
         }
 
@@ -590,11 +652,23 @@ class CupBot:
             return
         if ltp < rim * (1 - self.near):
             return
-        if self.capital_budget and self._deployed_notional() + trig * qty > self.capital_budget:
-            if self.verbose:
-                log(f"  CAP   {sym}: would deploy ₹{trig*qty:.0f} -> exceeds budget ₹{self.capital_budget:.0f} — no arm")
-            self._alert("error", sym, f"capital budget ₹{self.capital_budget:.0f} exhausted — {sym} not armed")
-            return
+        if self.capital_budget:
+            key_cap = (self.day, sym_u)
+            headroom = self.capital_budget - self._deployed_notional()
+            if trig * qty > headroom:
+                # Budget is spent: no arm. Record it as a MISS (owner rule 2026-11-05) so
+                # the report can say which trades were missed and whether funding is short.
+                if key_cap not in self._budget_missed:
+                    self._budget_missed[key_cap] = {"since": time.time(), "need": trig * qty,
+                                                    "headroom": max(headroom, 0.0)}
+                    log(f"  CAP   {sym}: needs ₹{trig*qty:,.0f}, headroom ₹{max(headroom,0):,.0f} "
+                        f"— MISSED (budget spent, not armed)")
+                    self._alert("error", sym,
+                                f"MISSED — budget ₹{self.capital_budget:,.0f} spent: needs "
+                                f"₹{trig*qty:,.0f}, only ₹{max(headroom,0):,.0f} left. No arm.")
+                return
+            # Budget has room again (a position exited): clear the miss so it can arm.
+            self._budget_missed.pop(key_cap, None)
         try:
             sid = self._place_buy(sym, qty, trig)
         except LiveOrderError as e:
@@ -617,6 +691,7 @@ class CupBot:
                 log(f"  ARM   {sym}: buy-stop rejected ({n}/{ARM_FAIL_LIMIT}): {e}")
                 self._alert("error", sym, f"buy-stop rejected: {e}")
                 if n >= ARM_FAIL_LIMIT:
+                    self._arm_fail_since[key] = time.time()
                     log(f"  ARM   {sym}: {n} rejections — limit reached, no further attempts today")
                     self._alert("error", sym, f"{n} arm rejections — giving up for today")
             return

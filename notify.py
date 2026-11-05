@@ -30,15 +30,15 @@ def send(text: str, silent: bool = False):
 
 # --- event helpers (mode tag makes it obvious paper vs live) ---
 def funds_status(mode, snap, note=None):
-    """Periodic status + impact: cash, cup exposure against the cap, what is blocked.
+    """Status + impact for a BLOCK: cash, cup exposure against the cap, what is missed.
 
-    Owner rule 2026-11-05 — he must be able to see, without asking, whether a symbol is
-    being held back by money and what the account can actually fund.
+    Owner rule 2026-11-05 — only sent while something is actually blocked. Deterministic
+    wording, no model involved: the question at the end is the decision he owns.
     """
     def money(v):
         return "n/a" if v is None else f"₹{v:,.0f}"
 
-    lines = [f"📊 <b>[{mode}] funds / exposure</b>"]
+    lines = [f"⛔ <b>[{mode}] action blocked</b>"]
     lines.append(f"Available: <b>{money(snap.get('available'))}</b>")
     if snap.get("budget"):
         lines.append(f"Cup deployed: {money(snap.get('deployed'))} of {money(snap.get('budget'))} "
@@ -49,17 +49,29 @@ def funds_status(mode, snap, note=None):
         lines.append("Armed: " + ", ".join(snap["armed"]))
     if snap.get("held"):
         lines.append("Holding: " + ", ".join(snap["held"]))
-    blocked = snap.get("blocked") or {}
-    if blocked:
-        parts = []
-        for s, b in sorted(blocked.items()):
+
+    blocks = snap.get("blocks") or {}
+    missed, cash_short, budget_short = [], 0.0, 0.0
+    for s, b in sorted(blocks.items()):
+        if b.get("reason") == "budget":
+            hr = b.get("headroom") or 0
+            missed.append(f"{s} (needs {money(b.get('need'))}, cup headroom {money(hr)})")
+            budget_short += max((b.get("need") or 0) - hr, 0.0)
+        else:
             was = b.get("at_rejection")
-            extra = f", was {money(was)} at last rejection" if was is not None else ""
-            parts.append(f"{s} needs {money(b.get('need'))}{extra}")
-        lines.append("⛔ <b>Blocked for funds</b> — " + "; ".join(parts))
-        lines.append("Re-arms automatically once the balance covers it.")
-    else:
-        lines.append("Nothing blocked for funds.")
+            extra = f", cash was {money(was)} when refused" if was is not None else ""
+            missed.append(f"{s} (needs {money(b.get('need'))}{extra})")
+            cash_short += max((b.get("need") or 0) - (snap.get("available") or 0), 0.0)
+
+    if missed:
+        lines.append("Missed / not armed: " + "; ".join(missed))
+    if cash_short:
+        lines.append(f"Cash short by about <b>{money(cash_short)}</b>.")
+    if budget_short:
+        lines.append(f"Cup budget short by about <b>{money(budget_short)}</b> "
+                     f"— add budget, or free it by letting a position exit.")
+    if cash_short or budget_short:
+        lines.append("It re-arms by itself once the gap is covered, or when the cup leaves its zone.")
     if note:
         lines.append(note)
     send("\n".join(lines))

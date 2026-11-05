@@ -211,6 +211,18 @@ def main():
         notify.send(f"🚀 <b>[{tag}] Cup bot started</b>\n{len(watchlist)} stocks | "
                     f"poll {poll}s | near {near*100:.1f}%")
 
+    # --- funds / exposure heartbeat -------------------------------------------------
+    # Owner rule 2026-11-05: check every FUNDS_CHECK_SEC whether a funds-blocked symbol
+    # can now be funded, and tell him the status and impact on Telegram. The message is
+    # sent when the blocked set CHANGES (including clearing), and then at most every
+    # REPORT_REPEAT_SEC while something is still blocked — a 6.25h session would
+    # otherwise produce ~190 messages at a flat 2-minute cadence.
+    FUNDS_CHECK_SEC = 120
+    REPORT_REPEAT_SEC = 900
+    next_funds_check = 0.0
+    last_report_at = 0.0
+    last_blocked = ()
+
     try:
         while True:
             if is_market_hours():
@@ -220,6 +232,21 @@ def main():
                     norders = len(broker.open_orders())
                     print(f"[{datetime.now(IST):%H:%M:%S}] cycle ok | quotes {len(prices)} | "
                           f"open orders {norders} | positions {npos}", flush=True)
+
+                    now_m = time.monotonic()
+                    if now_m >= next_funds_check:
+                        next_funds_check = now_m + FUNDS_CHECK_SEC
+                        snap = bot.funds_snapshot()
+                        blocked = tuple(sorted((snap.get("blocked") or {}).keys()))
+                        changed = blocked != last_blocked
+                        stale = blocked and (now_m - last_report_at) >= REPORT_REPEAT_SEC
+                        if alerts and (changed or stale):
+                            note = None
+                            if changed and last_blocked and not blocked:
+                                note = "✅ Previously blocked symbols can be funded again."
+                            notify.funds_status(tag, snap, note=note)
+                            last_report_at = now_m
+                        last_blocked = blocked
                 except Exception as e:
                     print(f"cycle error: {e}")
                     if alerts:

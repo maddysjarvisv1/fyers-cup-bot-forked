@@ -29,6 +29,42 @@ def send(text: str, silent: bool = False):
 
 
 # --- event helpers (mode tag makes it obvious paper vs live) ---
+def funds_status(mode, snap, note=None):
+    """Periodic status + impact: cash, cup exposure against the cap, what is blocked.
+
+    Owner rule 2026-11-05 — he must be able to see, without asking, whether a symbol is
+    being held back by money and what the account can actually fund.
+    """
+    def money(v):
+        return "n/a" if v is None else f"₹{v:,.0f}"
+
+    lines = [f"📊 <b>[{mode}] funds / exposure</b>"]
+    lines.append(f"Available: <b>{money(snap.get('available'))}</b>")
+    if snap.get("budget"):
+        lines.append(f"Cup deployed: {money(snap.get('deployed'))} of {money(snap.get('budget'))} "
+                     f"(headroom {money(snap.get('headroom'))})")
+    else:
+        lines.append(f"Cup deployed: {money(snap.get('deployed'))} — no cap configured")
+    if snap.get("armed"):
+        lines.append("Armed: " + ", ".join(snap["armed"]))
+    if snap.get("held"):
+        lines.append("Holding: " + ", ".join(snap["held"]))
+    blocked = snap.get("blocked") or {}
+    if blocked:
+        parts = []
+        for s, b in sorted(blocked.items()):
+            was = b.get("at_rejection")
+            extra = f", was {money(was)} at last rejection" if was is not None else ""
+            parts.append(f"{s} needs {money(b.get('need'))}{extra}")
+        lines.append("⛔ <b>Blocked for funds</b> — " + "; ".join(parts))
+        lines.append("Re-arms automatically once the balance covers it.")
+    else:
+        lines.append("Nothing blocked for funds.")
+    if note:
+        lines.append(note)
+    send("\n".join(lines))
+
+
 def armed(mode, sym, ltp, trigger, qty):
     send(f"👀 <b>[{mode}] ARMED {sym}</b>\nLTP {ltp} → buy-stop @ {trigger} × {qty}")
 

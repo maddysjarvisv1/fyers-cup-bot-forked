@@ -18,6 +18,7 @@ Both halves are needed; neither alone is live-safe. See the design doc for why.
 """
 import json
 import os
+import time
 from dataclasses import asdict
 from datetime import datetime, timezone, timedelta
 import cup_sl_engine as sl
@@ -27,8 +28,11 @@ NEAR_PCT = 0.01   # arm a buy-stop only within 1% of the rim
 # Rejected arm attempts allowed per symbol per day. A rejected placement leaves no
 # trace in _in_flight/_traded_today, so without this cap the bot re-tries the same
 # rejected buy-stop every cycle until the session ends (seen 2026-11-05: repeated
-# -99 Margin Shortfall attempts). Owner instruction 2026-11-05: stop after 3.
+# -99 Margin Shortfall attempts). Owner instruction 2026-11-05: stop after 3, BUT a
+# funds-blocked symbol must re-arm once the account can fund it again — so the cap is
+# enforced only while the money that caused it is still missing (see _entry_one).
 ARM_FAIL_LIMIT = 3
+FUNDS_CACHE_SEC = 60   # available-balance lookups are cached this long (rate limits)
 IST = timezone(timedelta(hours=5, minutes=30))   # India has no DST
 
 # Number of consecutive cycles a position must be absent from positions()
@@ -137,6 +141,14 @@ class CupBot:
         # (day, SYM) -> rejected arm attempts today (see ARM_FAIL_LIMIT). Persisted
         # for the day so a same-day restart does not restart the hammering.
         self._arm_fails = {}
+        # (day, SYM) -> available ₹ at that symbol's last rejected arm. The cap lifts
+        # only when the account can fund the arm AND the balance moved past that number.
+        self._arm_fail_avail = {}
+        # (day, SYM) -> True while an attempt is running that was allowed by a funds
+        # recovery. That attempt gets exactly one try: if it fails too, the symbol goes
+        # straight back to the cap instead of getting a fresh 3 tries (no re-hammering).
+        self._arm_lift_used = {}
+        self._funds_cache = (0.0, None)   # (monotonic_ts, available ₹)
         self.day = _today()
         self._last_clock_day = self.day
         if os.path.exists(state_path):
@@ -159,6 +171,8 @@ class CupBot:
             self._missed_today.clear()
             self._traded_today.clear()
             self._arm_fails.clear()
+            self._arm_fail_avail.clear()
+            self._arm_lift_used.clear()
             self.day = _today()
             self._last_clock_day = self.day
             log("  new trading day — stored stop ids cleared, stops will be re-placed")
@@ -249,6 +263,8 @@ class CupBot:
                 self._missed_today.clear()
                 self._traded_today.clear()
                 self._arm_fails.clear()
+                self._arm_fail_avail.clear()
+                self._arm_lift_used.clear()
                 self.day = now_day
                 self._last_clock_day = now_day
             prices = self.price_source(self._syms())
@@ -458,14 +474,66 @@ class CupBot:
     # -- entry -----------------------------------------------------------------
     def _entry_have(self):
         have = {p["symbol"] for p in self.broker.positions()}
-        have |= {o["symbol"] for o in self.broker.open_orders()}
+        orders = self.broker.open_orders()
+        have |= {o["symbol"] for o in orders}
         # _in_flight is intentionally not persisted; clear any symbol whose
         # buy-stop is no longer an open order AND produced no position (it was
         # cancelled/rejected/expired) so it can re-arm.
         for sym in list(self._in_flight):
             if sym not in have:
                 self._in_flight.discard(sym)
+        # Re-adopt OUR OWN resting entry buy-stops. _in_flight is not persisted, so after
+        # any restart a live buy-stop placed before it would be invisible to
+        # _deployed_notional() — and the ₹50k cup cap would under-count real exposure.
+        # Sell stops are excluded: they belong to positions that are already counted.
+        for o in orders:
+            if o.get("mine") and str(o.get("side", "")).upper() == "BUY":
+                self._in_flight.add(o["symbol"])
         return have
+
+    def _available_funds(self, force=False):
+        """Available ₹ from the live broker, or None when unknown (paper / API error).
+
+        Cached for FUNDS_CACHE_SEC so a symbol sitting at the arm-fail cap cannot turn
+        the entry scan into a funds-API hammer. force=True bypasses the cache.
+        """
+        now = time.monotonic()
+        ts, val = self._funds_cache
+        if not force and now - ts < FUNDS_CACHE_SEC:
+            return val
+        c = getattr(self.broker, "c", None)
+        val = None
+        if c is not None:
+            try:
+                for r in (c.funds().get("fund_limit") or []):
+                    if r.get("title") == "Available Balance":
+                        val = float(r.get("equityAmount") or 0)
+                        break
+            except Exception:
+                val = None
+        self._funds_cache = (now, val)
+        return val
+
+    def funds_snapshot(self):
+        """Status + impact for the periodic Telegram report (see run.py)."""
+        avail = self._available_funds()
+        deployed = self._deployed_notional()
+        budget = self.capital_budget
+        blocked = {}
+        for w in self.watchlist:
+            s = str(w["symbol"]).upper()
+            if self._arm_fails.get((self.day, s), 0) >= ARM_FAIL_LIMIT:
+                need = align_tick(float(w["trigger"])) * int(w["qty"])
+                blocked[s] = {"need": need, "at_rejection": self._arm_fail_avail.get((self.day, s))}
+        return {
+            "available": avail,
+            "deployed": deployed,
+            "budget": budget,
+            "headroom": (budget - deployed) if budget else None,
+            "armed": sorted(self._in_flight),
+            "blocked": blocked,
+            "held": sorted(self.pos_state),
+        }
 
     def _deployed_notional(self):
         """₹ of cup notional currently committed (filled positions + armed buy-stops).
@@ -500,8 +568,18 @@ class CupBot:
         if (self.day, sym_u) in self._missed_today or (self.day, sym_u) in self._traded_today:
             return
         if self._arm_fails.get((self.day, sym_u), 0) >= ARM_FAIL_LIMIT:
-            # Already rejected ARM_FAIL_LIMIT times today — stop hammering the broker.
-            return
+            # Blocked for the day — but only while the constraint that caused it holds.
+            # Owner rule 2026-11-05: if the account can now fund this arm AND the balance
+            # has moved past the level at the last rejection, lift the cap and retry.
+            need = align_tick(float(w["trigger"])) * int(w["qty"])
+            avail = self._available_funds()
+            was = self._arm_fail_avail.get((self.day, sym_u))
+            if avail is None or avail < need or (was is not None and avail <= was):
+                return
+            log(f"  ARM   {sym}: funds recovered (now ₹{avail:,.2f}, need ₹{need:,.2f}, "
+                f"was ₹{was:,.2f} at the last rejection) — retry allowed")
+            self._arm_fails.pop((self.day, sym_u), None)
+            self._arm_lift_used[(self.day, sym_u)] = True
         if w.get("valid_until") and str(w["valid_until"]) < self.day:
             return   # momentum row expired: a breakout level is only good for its next session
         ltp = prices.get(sym)
@@ -524,15 +602,26 @@ class CupBot:
             # Count it: a rejection leaves no other trace, so without the count the
             # scan re-tries the identical order every cycle (ARM_FAIL_LIMIT caps it).
             key = (self.day, sym_u)
-            n = self._arm_fails.get(key, 0) + 1
-            self._arm_fails[key] = n
-            log(f"  ARM   {sym}: buy-stop rejected ({n}/{ARM_FAIL_LIMIT}): {e}")
-            self._alert("error", sym, f"buy-stop rejected: {e}")
-            if n >= ARM_FAIL_LIMIT:
-                log(f"  ARM   {sym}: {n} rejections — limit reached, no further attempts today")
-                self._alert("error", sym, f"{n} arm rejections — giving up for today")
+            # Remember the balance at the moment of refusal: the cap only lifts when the
+            # account can fund the arm AND the balance has moved past this number.
+            self._arm_fail_avail[key] = self._available_funds(force=True)
+            if self._arm_lift_used.pop(key, False):
+                # It already had its one post-recovery try — capped again, no re-hammering.
+                self._arm_fails[key] = ARM_FAIL_LIMIT
+                log(f"  ARM   {sym}: rejected again after the funds-recovery retry — capped "
+                    f"until the balance moves past ₹{self._arm_fail_avail[key]:,.2f}")
+                self._alert("error", sym, "rejected after funds recovery — capped until the balance changes")
+            else:
+                n = self._arm_fails.get(key, 0) + 1
+                self._arm_fails[key] = n
+                log(f"  ARM   {sym}: buy-stop rejected ({n}/{ARM_FAIL_LIMIT}): {e}")
+                self._alert("error", sym, f"buy-stop rejected: {e}")
+                if n >= ARM_FAIL_LIMIT:
+                    log(f"  ARM   {sym}: {n} rejections — limit reached, no further attempts today")
+                    self._alert("error", sym, f"{n} arm rejections — giving up for today")
             return
         self._in_flight.add(sym)
+        self._arm_lift_used.pop((self.day, sym_u), None)
         if self.verbose:
             log(f"  ARM   {sym}: ltp {ltp} within 1% of rim {rim} -> buy-stop @ {trig} x{qty}")
         self._alert("armed", sym, ltp, trig, qty)

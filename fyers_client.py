@@ -276,6 +276,20 @@ class FyersClient:
     def orderbook(self):
         return self.fy.orderbook()
 
+    def gtt_orders(self):
+        """Resting GTT/OCO orders.
+
+        A standing stop-loss lives in THIS book, not in orderbook(). Checking only the
+        orderbook produces the wrong answer "no stop exists anywhere" — and a GTT that
+        already covers a position must be adopted, never duplicated (two live sells on
+        the same shares oversell if the level is hit).
+        """
+        try:
+            r = self.fy.gtt_orderbook()
+        except Exception:
+            return []
+        return (r.get("orderBook") or []) if isinstance(r, dict) else []
+
     # ---- order placement (REAL money — use deliberately) ----
     def place_buy_stop(
         self,

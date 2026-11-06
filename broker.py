@@ -427,12 +427,34 @@ class LiveBroker:
     def positions(self):
         resp = self.c.positions()
         out = []
+        seen = set()
         for p in ((resp.get("netPositions") or []) if isinstance(resp, dict) else []):
             netqty = self._int(p.get("netQty")) or 0
             if netqty > 0:
                 avg = p.get("avgPrice") or p.get("netAvg") or 0
-                out.append({"symbol": self._sym(p.get("symbol")),
-                            "qty": int(netqty), "avg": float(avg or 0)})
+                sym = self._sym(p.get("symbol"))
+                seen.add(sym)
+                out.append({"symbol": sym, "qty": int(netqty), "avg": float(avg or 0)})
+        # CNC delivery positions live in a SEPARATE book (`holdings()`), not netPositions.
+        # Without merging them the bot cannot see — and therefore cannot protect — any
+        # delivery position it opened: it logs the symbol as foreign, drops it from its
+        # own state, and the protective stop is never re-placed after the day's stop
+        # expires. Verified live 2026-11-06: SONACOMS-EQ 16 @873.5 was held in holdings
+        # while positions() reported nothing for it.
+        try:
+            h = self.c.holdings()
+        except Exception:
+            h = None
+        for x in ((h.get("holdings") or []) if isinstance(h, dict) else []):
+            qty = self._int(x.get("quantity")) or self._int(x.get("remainingQuantity")) or 0
+            if qty <= 0:
+                continue
+            sym = self._sym(x.get("symbol"))
+            if sym in seen:
+                continue
+            seen.add(sym)
+            out.append({"symbol": sym, "qty": int(qty),
+                        "avg": float(x.get("costPrice") or 0)})
         return out
 
     def open_orders(self, symbol=None, mine_only=False):
@@ -450,6 +472,25 @@ class LiveBroker:
                         "side": "BUY" if self._int(o.get("side")) == 1 else "SELL",
                         "trigger": o.get("stopPrice"), "qty": o.get("qty"),
                         "mine": mine})
+        return out
+
+    def gtt_stops(self, symbol=None):
+        """Resting GTT/OCO stops, normalised. A standing SL lives here, not in the
+        orderbook, so both books must be read before claiming no stop exists."""
+        fn = getattr(self.c, "gtt_orders", None)
+        if fn is None:
+            return []
+        out = []
+        for g in (fn() or []):
+            if self._int(g.get("ord_status")) not in self.OPEN_STATUS:
+                continue
+            sym = self._sym(g.get("symbol"))
+            if symbol is not None and sym != str(symbol).upper():
+                continue
+            out.append({"id": str(g.get("id")), "symbol": sym,
+                        "side": "SELL" if self._int(g.get("tran_side")) == -1 else "BUY",
+                        "qty": self._int(g.get("qty")) or 0,
+                        "trigger": g.get("price_trigger"), "limit": g.get("price_limit")})
         return out
 
     def report(self):

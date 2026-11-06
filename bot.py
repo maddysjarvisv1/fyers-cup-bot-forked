@@ -218,11 +218,42 @@ class CupBot:
 
     def _managed(self):
         """Symbols this bot may adopt/protect: the watchlist, anything with a
-        buy-stop in flight, and anything already tracked. Everything else —
-        stock bought by hand in the same account — is left alone."""
+        buy-stop in flight, anything already tracked, and anything the LEDGER still
+        records as an open position. Everything else — stock bought by hand in the
+        same account — is left alone.
+
+        The ledger leg is what makes ownership survive a restart: in-memory state is
+        rebuilt empty, so without it a position the bot opened is mistaken for
+        hand-bought stock, dropped from state, and its protective stop is never
+        re-placed (live 2026-11-06: SONACOMS-EQ 16 @873.5).
+        """
         if not self.adopt_watchlist_only:
             return None   # sentinel: caller should treat every symbol as managed
-        return self._watch_syms() | set(self._in_flight) | set(self.pos_state)
+        managed = self._watch_syms() | set(self._in_flight) | set(self.pos_state)
+        led = self.ledger
+        if led is not None:
+            try:
+                managed |= {str(s).upper() for s in led.open_symbols()}
+            except Exception as e:
+                log(f"  WARN  could not read open positions from the ledger: {e}")
+        return managed
+
+    def _existing_gtt_stop(self, sym, qty):
+        """A resting SELL GTT on this symbol covering at least qty, or None.
+
+        Adopting it is mandatory: placing a second stop on shares already covered by a
+        live GTT means two sells can fire on the same quantity and oversell the account.
+        """
+        fn = getattr(self.broker, "gtt_stops", None)
+        if fn is None:
+            return None
+        try:
+            for g in fn(sym):
+                if str(g.get("side", "")).upper() == "SELL" and int(g.get("qty") or 0) >= int(qty):
+                    return g
+        except Exception as e:
+            log(f"  WARN  GTT book read failed for {sym}: {e}")
+        return None
 
     def _alert(self, fn, *a, **k):
         if self.tracker is not None:
@@ -253,6 +284,29 @@ class CupBot:
         if fails_for_day:
             blob["_arm_fails_today"] = fails_for_day
         json.dump(blob, open(self.state_path, "w"), indent=2)
+        self._mirror_positions_to_ledger()
+
+    def _mirror_positions_to_ledger(self):
+        """Record live positions + their stop ids in the ledger DB.
+
+        bot_state_*.json is rebuilt from the broker on every run, and the stop ids were
+        never persisted anywhere durable — so after a restart a position the bot opened
+        looked abandoned and its stop was never re-placed. The ledger row is the durable
+        record. Never fatal: a mirror failure must not stop the trading loop.
+        """
+        led = self.ledger
+        if led is None:
+            return
+        try:
+            for sym, ps in self.pos_state.items():
+                st = ps.get("state") or {}
+                led.save_position(sym, st.get("qty_remaining") or st.get("qty_total"),
+                                  st.get("entry"), st.get("sl"), ps.get("sell_stop_id"))
+            for sym in led.open_symbols():
+                if sym not in self.pos_state:
+                    led.clear_position(sym)
+        except Exception as e:
+            log(f"  WARN  ledger position mirror failed: {e}")
 
     def _syms(self):
         s = {w["symbol"] for w in self.watchlist}
@@ -347,10 +401,28 @@ class CupBot:
             raise LiveOrderError(f"{fn.__name__} returned {res!r}")
         return res
 
-    def _has_live_stop(self, sym):
+    def _has_live_stop(self, sym, ps=None):
+        """True when a protective SELL stop is resting for sym.
+
+        TWO books must be checked. The orderbook holds the DAY-validity sell-stops the
+        bot places; the GTT book holds standing stops (e.g. one adopted from the owner).
+        Checking only the orderbook declares an adopted GTT missing, so the heal block
+        re-places a duplicate stop every single cycle — which is both noise and a real
+        oversell risk. Verified live 2026-11-06.
+        """
         for o in self.broker.open_orders(sym):
             if o.get("side") == "SELL":
                 return True
+        if ps is not None and ps.get("stop_kind") == "gtt":
+            fn = getattr(self.broker, "gtt_stops", None)
+            if fn is not None:
+                try:
+                    sid = str(ps.get("sell_stop_id") or "")
+                    for g in fn(sym):
+                        if g.get("side") == "SELL" and (not sid or str(g.get("id")) == sid):
+                            return True
+                except Exception as e:
+                    log(f"  WARN  GTT check failed for {sym}: {e}")
         return False
 
     # === LIVE-only safety net ================================================
@@ -391,6 +463,17 @@ class CupBot:
                 self._reconcile_qty(sym, p)   # partial-fill / drift resync
                 continue
             st = self._new_pos_state(sym, p["avg"], p["qty"])
+            # A resting GTT that already covers this position IS its stop. Adopt it —
+            # placing a second sell on the same shares would oversell if the level fires.
+            gtt = self._existing_gtt_stop(sym, p["qty"])
+            if gtt is not None:
+                st.sl = float(gtt.get("trigger") or st.sl)
+                self.pos_state[sym] = {"state": asdict(st),
+                                       "sell_stop_id": str(gtt.get("id")),
+                                       "stop_kind": "gtt"}
+                log(f"  ADOPT {sym}: resting GTT {gtt.get('id')} @ {st.sl} already covers "
+                    f"{p['qty']} — adopted as the stop, no duplicate placed")
+                continue
             try:
                 sid = self._place_sell(sym, p["qty"], st.sl)
             except LiveOrderError as e:
@@ -775,7 +858,7 @@ class CupBot:
             # only the resting order is gone — so this check runs in every
             # mode. Treat it exactly like "sell_stop_id was never set": the
             # self-heal block right below re-places it this same cycle.
-            if ps.get("sell_stop_id") and not self._has_live_stop(sym):
+            if ps.get("sell_stop_id") and not self._has_live_stop(sym, ps):
                 if self.verbose:
                     log(f"  HEAL  {sym}: recorded stop {ps['sell_stop_id']} no longer resting — will re-arm")
                 ps["sell_stop_id"] = None
@@ -793,6 +876,17 @@ class CupBot:
             # unset here falls through to the "exits" branch below, which
             # market-sells at the CURRENT ltp instead of a stale trigger.
             if not ps.get("sell_stop_id") and ltp > ps["state"].get("sl", 0):
+                # A resting GTT may already cover this position (adopted earlier, or the
+                # owner's own). Re-adopt it instead of placing a duplicate sell.
+                gtt = self._existing_gtt_stop(sym, ps["state"].get("qty_remaining") or 0)
+                if gtt is not None:
+                    ps["sell_stop_id"] = str(gtt.get("id"))
+                    ps["stop_kind"] = "gtt"
+                    if gtt.get("trigger"):
+                        ps["state"]["sl"] = float(gtt["trigger"])
+                    log(f"  ADOPT {sym}: resting GTT {gtt.get('id')} re-adopted as the stop "
+                        f"@ {ps['state']['sl']} — no duplicate placed")
+                    continue
                 orphan = self._orphan_stops.get(sym)
                 if orphan and not self._cancel_tolerant(orphan, sym):
                     if self.verbose:

@@ -1,0 +1,19 @@
+{
+  "SONACOMS": {
+    "state": {
+      "entry": 873.5,
+      "qty_total": 16,
+      "qty_remaining": 16,
+      "phase": "ACTIVE",
+      "sl": 821.1,
+      "highest": 880.85,
+      "time_stop_days": 0,
+      "entry_day": ""
+    },
+    "sell_stop_id": "26102800312542"
+  },
+  "_day": "2026-10-28",
+  "_traded_today": [
+    "SONACOMS"
+  ]
+}

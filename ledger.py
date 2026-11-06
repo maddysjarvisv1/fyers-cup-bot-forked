@@ -74,6 +74,16 @@ CREATE TABLE IF NOT EXISTS missed_entries (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_missed_entries_day_symbol
     ON missed_entries(day, symbol);
+CREATE TABLE IF NOT EXISTS positions (
+    symbol      TEXT PRIMARY KEY,
+    qty         INTEGER,
+    avg         REAL,
+    sl          REAL,
+    stop_id     TEXT,
+    opened_at   TEXT,
+    updated_at  TEXT,
+    closed_at   TEXT
+);
 """
 
 
@@ -116,6 +126,50 @@ class Ledger:
             return [dict(r) for r in c.execute(sql, params).fetchall()]
         finally:
             c.close()
+
+    # -- live positions: durable ownership + the protective stop id -----------
+    # WHY THIS TABLE EXISTS: the bot's in-memory position/stop state is rebuilt on
+    # every restart and its stop ids were never persisted. A position opened before a
+    # restart therefore looked abandoned — the bot logged it as "not opened by this
+    # bot", dropped it, and never re-placed the stop, so the holding sat unprotected
+    # (live 2026-11-06: SONACOMS-EQ 16 @873.5 held with no bot-managed stop). Recording
+    # the position and its stop id here makes ownership and protection survive a crash.
+    def save_position(self, symbol, qty, avg, sl=None, stop_id=None):
+        self._exec(
+            "INSERT INTO positions (symbol, qty, avg, sl, stop_id, opened_at, updated_at, closed_at) "
+            "VALUES (?,?,?,?,?,?,?,NULL) "
+            "ON CONFLICT(symbol) DO UPDATE SET qty=excluded.qty, avg=excluded.avg, "
+            "sl=excluded.sl, stop_id=excluded.stop_id, updated_at=excluded.updated_at, "
+            "closed_at=NULL",
+            (symbol, qty, avg, sl, stop_id, _now(), _now()))
+
+    def clear_position(self, symbol):
+        self._exec("UPDATE positions SET closed_at=?, updated_at=? WHERE symbol=?",
+                   (_now(), _now(), symbol))
+
+    def open_positions(self):
+        """Open (not closed) recorded positions, newest first."""
+        return self._rows("SELECT * FROM positions WHERE closed_at IS NULL ORDER BY symbol")
+
+    def open_symbols(self):
+        """Symbols this bot opened and has not closed — durable ownership evidence.
+
+        Two sources, unioned: the positions table (written on every save) and the trades
+        ledger (a BUY with no matching SELL). The trades leg matters because it already
+        holds history from before the positions table existed, so ownership survives a
+        state wipe even for old positions.
+        """
+        out = {r["symbol"] for r in self.open_positions()}
+        for r in self._rows(
+            "SELECT symbol, SUM(CASE WHEN side='BUY' THEN qty ELSE -qty END) AS net "
+            "FROM trades GROUP BY symbol HAVING net > 0"
+        ):
+            out.add(r["symbol"])
+        return sorted(out)
+
+    def position(self, symbol):
+        r = self._rows("SELECT * FROM positions WHERE symbol=?", (symbol,))
+        return r[0] if r else None
 
     # -- cup lifecycle -------------------------------------------------------
     def set_status(self, symbol, status, **fields):

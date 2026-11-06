@@ -159,8 +159,17 @@ def restart_bot():
     return bool(bot_pids()), f"relaunched ({lock_msg}); funds preflight not yet seen in the log"
 
 
-def apply_from_text(text):
-    """Extract -> refuse-if-fresh -> exchange -> restart. Returns a JSON-safe result dict."""
+def apply_from_text(text, restart=False):
+    """Extract -> refuse-if-fresh -> exchange. Returns a JSON-safe result dict.
+
+    It does NOT restart the bot unless the caller explicitly asks (restart=True).
+
+    WHY: this function is the dashboard's only POST endpoint. Restarting from here
+    relaunched run.py with whatever MODE/CONFIRM_LIVE the .env happened to hold, so
+    pasting the daily login link into the dashboard could start a LIVE trading process
+    — and it bypassed the supervisor cron that had been paused. A login must only ever
+    save the token.
+    """
     code = extract_code(text)
     if not code:
         return {"ok": False, "stage": "extract",
@@ -178,12 +187,16 @@ def apply_from_text(text):
     if not ok:
         return {"ok": False, "stage": "exchange", "error": str(info)[:200]}
 
-    tlen = info if isinstance(info, int) else len(str(info))
-    r_ok, r_msg = restart_bot()
     new = status()
-    return {"ok": True, "stage": "done", "token_len": tlen,
-            "token_date": new["token_date"], "bot_restarted": r_ok, "bot_detail": r_msg,
-            "fresh": new["fresh"]}
+    out = {"ok": True, "stage": "done", "token_date": new["token_date"],
+           "fresh": new["fresh"], "restarted": False}
+    if restart:
+        r_ok, r_msg = restart_bot()
+        out["restarted"] = r_ok
+        out["restart_detail"] = r_msg
+    else:
+        out["note"] = "token saved; the bot was not restarted"
+    return out
 
 
 if __name__ == "__main__":

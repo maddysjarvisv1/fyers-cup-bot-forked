@@ -1,0 +1,23 @@
+{
+  "started_at": "2026-11-04T08:00:35.911398+05:30",
+  "finished_at": "2026-11-04T08:18:36.557701+05:30",
+  "symbols_total": 2392,
+  "ok": 2192,
+  "symbols_ok": 2192,
+  "error": 200,
+  "error_rate": 0.083612,
+  "by_error_type": {
+    "auth": 0,
+    "http": 0,
+    "parse": 196,
+    "empty": 4
+  },
+  "filtered_by_reason": {
+    "insufficient_history": 13,
+    "low_volume": 920,
+    "ath_too_recent": 1122,
+    "below_queue_threshold": 137
+  },
+  "candidates": 0,
+  "verdict": "FAILED"
+}

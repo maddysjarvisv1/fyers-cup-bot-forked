@@ -320,3 +320,31 @@ def test_symbols_ok_below_2000_fails_even_with_zero_errors(tmp_path, monkeypatch
     assert art["verdict"] == "FAILED"
     assert art["ok"] == 500
     assert art["error"] == 0
+
+
+def test_trailing_nan_close_row_is_not_dropped_as_parse_error(monkeypatch):
+    """Regression: yfinance can return a trailing bar whose Close is NaN (a pending/partial
+    bar, observed as NaN Open/High/Close with a populated Volume). The screener must fall back
+    to the last VALID close instead of discarding the whole symbol as a 'parse' error — before
+    the fix this silently excluded ~13% of the NSE universe every run and forced verdict=FAILED."""
+    highs = [100.0] * len(DATES_100)
+    highs[0] = 419.5  # old ATH (> 3 years) -> genuine cup
+    closes = [415.0] * len(DATES_100)
+    vols = [250_000.0] * len(DATES_100)
+    df = pd.DataFrame({"High": highs, "Close": closes, "Volume": vols}, index=DATES_100)
+    trailing = pd.DataFrame(
+        {"High": [float("nan")], "Close": [float("nan")], "Volume": [117_097.0]},
+        index=pd.date_range("2026-11-06", periods=1, freq="D"),
+    )
+    df = pd.concat([df, trailing])
+
+    monkeypatch.setattr(
+        nse_screener.yf,
+        "Ticker",
+        lambda _s: type("_T", (), {"history": lambda self, **kw: df})(),
+    )
+
+    r = nse_screener.evaluate_symbol("SYM_NAN")
+    assert r["error_type"] is None, r
+    assert r["outcome"] == "candidate", r
+    assert r["row"]["current"] == 415.0

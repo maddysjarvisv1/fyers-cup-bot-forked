@@ -261,7 +261,7 @@ def _evaluate_symbol_core(sym: str) -> dict:
                 "error_detail": None,
             }
 
-        cur = float(h["Close"].iloc[-1])
+        cur = float(h["Close"].dropna().iloc[-1])
         if pd.isna(cur):
             return {
                 "symbol": sym,

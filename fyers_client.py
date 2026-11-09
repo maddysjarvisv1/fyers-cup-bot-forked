@@ -453,6 +453,58 @@ class FyersClient:
         }
         return self.fy.place_gtt_order(data)
 
+    def place_sell_gtt(
+        self,
+        symbol,
+        qty,
+        trigger,
+        limit=None,
+        product="CNC",
+        order_tag="cupbot",
+        allow_t2t=False,
+        **validate_kwargs,
+    ):
+        """Good-till-triggered SELL stop — the protective stop for CNC delivery.
+
+        WHY THIS EXISTS (verified live 2026-11-06):
+          * a DAY SL-M sell stop is REJECTED for CNC — Fyers substitutes a limit and
+            refuses with "ORA:Trigger price 821.10 less than limit price 823.75";
+          * even when one is accepted it DIES at the close, leaving the position naked
+            every night until something re-places it.
+        A GTT survives sessions and Fyers accepts an explicit trigger/limit pair, so the
+        stop is placed once and stays put. Returns the RAW Fyers response — parse 's'/'id'.
+        """
+        from broker import align_tick
+        trigger = align_tick(trigger)
+        if limit is None:
+            limit = align_tick(trigger * 0.985)    # 1.5% below the trigger
+        limit = align_tick(limit)
+        if limit >= trigger:
+            raise FyersError(
+                f"sell-gtt {symbol}: limit {limit} must be BELOW trigger {trigger} "
+                f"(a sell stop fills on the way DOWN)")
+        offline_order = bool(validate_kwargs.pop("offline_order", False))
+        now = _resolve_now(self, validate_kwargs.pop("now", None))
+        violations = validate_order(
+            symbol, "SELL", qty, trigger, product, "GTT",
+            allow_t2t=allow_t2t, is_stop=True,
+            offline_order=offline_order, order_tag=order_tag, now=now,
+            **validate_kwargs,
+        )
+        self._enforce_preflight(violations, what=f"sell-gtt {symbol}",
+                                symbol=symbol, allow_t2t=allow_t2t)
+        if is_t2t_symbol(symbol) and not allow_t2t:
+            raise FyersError(
+                f"sell-gtt {symbol} refused: {nse(symbol)} is a T2T/BE-series delivery-only stock"
+            )
+        data = {
+            "symbol": nse(symbol), "side": -1, "productType": product,
+            "orderInfo": {"leg1": {"qty": int(qty), "price": limit,
+                                   "triggerPrice": trigger}},
+            "validity": "GTT",
+        }
+        return self.fy.place_gtt_order(data)
+
     def place_sell_stop(
         self,
         symbol,

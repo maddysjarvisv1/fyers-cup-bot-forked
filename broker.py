@@ -311,6 +311,22 @@ class LiveBroker:
         self._invalidate()
         return self._remember(oid)
 
+    def place_sell_stop_gtt(self, symbol, qty, trigger, order_tag="cupbot"):
+        """Protective SELL stop that SURVIVES the daily close (GTT).
+
+        Use this for CNC delivery positions instead of place_sell_stop: a DAY SL-M is
+        rejected by Fyers for CNC and dies at every close, which is how a position ends
+        up naked overnight. Returns the GTT id (string).
+        """
+        res = self.c.place_sell_gtt(symbol, qty, align_tick(trigger), order_tag=order_tag)
+        self._invalidate()
+        if not isinstance(res, dict) or res.get("s") != "ok":
+            raise RuntimeError(f"sell-gtt {symbol} rejected: {res}")
+        oid = str(res.get("id") or "")
+        if not oid:
+            raise RuntimeError(f"sell-gtt {symbol} returned no order id: {res}")
+        return self._remember(oid)
+
     def modify_stop(self, order_id, new_trigger):
         r = self.c.modify_order(order_id, stop_price=align_tick(new_trigger))
         self._invalidate()

@@ -353,13 +353,18 @@ class CupBot:
     # error somewhere in a broker double, or a future regression) must not be
     # silently accepted as success either, so it's checked explicitly here too.
     def _place_sell(self, sym, qty, trigger):
+        """Place the protective SELL stop as a GTT so it survives the daily close.
+
+        Was a DAY SL-M, which Fyers rejects for CNC and which expires at 15:30 — the
+        position then sat naked until something re-placed it. A GTT persists.
+        """
         trigger = align_tick(trigger)
         try:
-            sid = self.broker.place_sell_stop(sym, qty, trigger, order_tag=self.tag)
+            sid = self.broker.place_sell_stop_gtt(sym, qty, trigger, order_tag=self.tag)
         except Exception as e:
-            raise LiveOrderError(f"place_sell_stop failed for {sym}: {e}") from e
+            raise LiveOrderError(f"place_sell_gtt failed for {sym}: {e}") from e
         if not sid and self.mode == "LIVE":
-            raise LiveOrderError(f"place_sell_stop for {sym} returned no order id")
+            raise LiveOrderError(f"place_sell_gtt for {sym} returned no order id")
         return sid
 
     def _place_buy(self, sym, qty, trigger):
@@ -480,7 +485,7 @@ class CupBot:
                 log(f"  ERROR {sym}: could not place protective stop: {e}")
                 self._alert("error", sym, f"STOP PLACEMENT FAILED: {e}")
                 continue
-            self.pos_state[sym] = {"state": asdict(st), "sell_stop_id": sid}
+            self.pos_state[sym] = {"state": asdict(st), "sell_stop_id": sid, "stop_kind": "gtt"}
             self._traded_today.add((self.day, sym.upper()))
             self._in_flight.discard(sym)
             self._save()   # persist immediately — a later failure in this loop can't lose it
@@ -824,7 +829,7 @@ class CupBot:
                     # leave it out of pos_state; _reconcile_live's next pass will
                     # see the live position and retry the adoption
                     continue
-                self.pos_state[sym] = {"state": asdict(st), "sell_stop_id": sid}
+                self.pos_state[sym] = {"state": asdict(st), "sell_stop_id": sid, "stop_kind": "gtt"}
                 self._in_flight.discard(sym)
                 self._save()
                 if self.verbose:
@@ -901,6 +906,7 @@ class CupBot:
                     self._alert("error", sym, f"UNPROTECTED — stop re-place failed: {e}")
                     continue
                 ps["sell_stop_id"] = sid
+                ps["stop_kind"] = "gtt"
                 self._save()
                 if self.verbose:
                     log(f"  HEAL  {sym}: re-placed missing sell-stop {sid} @ {st0.sl} x{st0.qty_remaining}")

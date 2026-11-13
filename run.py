@@ -64,6 +64,15 @@ def load_watchlist(path="watchlist.csv", allow_t2t=False, today=None):
     return wl
 
 
+def is_entry_window():
+    """Allow new arms only until 15:15 IST; keep exits/healing until close."""
+    now = datetime.now(IST)
+    if now.weekday() >= 5:
+        return False
+    cutoff = now.replace(hour=15, minute=15, second=0, microsecond=0)
+    return now <= cutoff
+
+
 def is_market_hours():
     now = datetime.now(IST)
     if now.weekday() >= 5:
@@ -223,7 +232,7 @@ def main():
         while True:
             if is_market_hours():
                 try:
-                    prices, fills = bot.cycle()
+                    prices, fills = bot.cycle(allow_entries=is_entry_window())
                     npos = len(broker.positions())
                     norders = len(broker.open_orders())
                     print(f"[{datetime.now(IST):%H:%M:%S}] cycle ok | quotes {len(prices)} | "

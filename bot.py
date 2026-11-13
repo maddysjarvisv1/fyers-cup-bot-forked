@@ -313,7 +313,7 @@ class CupBot:
         s |= {p["symbol"] for p in self.broker.positions()}
         return list(s)
 
-    def cycle(self):
+    def cycle(self, allow_entries=True):
         # Always persist (try/finally), so a live op that raises mid-cycle still
         # writes out any earlier successful mutation this cycle (prevents a
         # restart from duplicating or re-booking work already done).
@@ -342,7 +342,10 @@ class CupBot:
             # Entry is isolated per symbol: a rejected buy-stop or broker error
             # alerts and is skipped, it does not abort the cycle after exits
             # have already run.
-            self._entry_pass_isolated(prices)
+            if allow_entries:
+                self._entry_pass_isolated(prices)
+            elif self.verbose:
+                log("  entry cutoff active — exits and stop healing still running")
             return prices, fills
         finally:
             self._save()

@@ -87,6 +87,15 @@ def step(state: PosState, ltp: float, today: str | None = None):
             actions.append(("modify_sl", state.sl))
         state.phase = "BE"
 
+    # 2b) Self-heal: in BE the stop belongs AT entry. If the modify failed (Fyers
+    #     rejected it, a network blip), the phase advanced but the resting stop did
+    #     not — and step 2 can never fire again because the phase already moved, so
+    #     the stop stays at its original level forever. Live 2026-12-18: SONACOMS sat
+    #     at phase BE with its stop still 6% below entry.
+    if state.phase == "BE" and state.sl < round(state.entry, 2):
+        state.sl = round(state.entry, 2)
+        actions.append(("modify_sl", state.sl))
+
     # 3) Partial book + start trailing at +20% (from BE)
     if state.phase == "BE" and ltp >= state.entry * (1 + PARTIAL_TRIGGER):
         book = state.qty_remaining // 2

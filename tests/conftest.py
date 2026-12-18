@@ -98,6 +98,41 @@ class LiveBrokerDouble:
                              "trigger": trigger, "side": "SELL", "status": "pending"})
         return oid
 
+    def place_sell_stop_gtt(self, symbol, qty, trigger, order_tag="cupbot"):
+        """Protective SELL stop as a GTT — the production stop path.
+
+        bot._place_sell() places CNC protective stops as GTTs (a DAY SL-M is rejected
+        by Fyers for CNC and dies at every close). Without this method on the double,
+        every reconcile/exit test errored on a missing attribute and the suite could
+        not guard the stop logic at all.
+        """
+        self.calls.append("place_sell_stop_gtt")
+        if self._should_fail("place_sell_stop_gtt", symbol):
+            raise RuntimeError(f"sell-gtt {symbol}: failed (s=error)")
+        self.placed.append(("SELL", symbol, qty, trigger))
+        oid = self._oid()
+        self.pending.append({"id": oid, "symbol": symbol, "qty": qty,
+                             "trigger": trigger, "side": "SELL", "status": "pending",
+                             "kind": "gtt"})
+        return oid
+
+    def gtt_stops(self, symbol=None):
+        """Resting GTT stops, normalised like broker.LiveBroker.gtt_stops.
+
+        A standing SL lives in the GTT book, not the orderbook, so the bot reads this
+        before concluding a position has no stop.
+        """
+        out = []
+        for o in self.pending:
+            if o.get("kind") != "gtt" or o.get("status") != "pending":
+                continue
+            if symbol is not None and o["symbol"] != str(symbol).upper():
+                continue
+            out.append({"id": o["id"], "symbol": o["symbol"], "side": o["side"],
+                        "qty": o["qty"], "trigger": o.get("trigger"),
+                        "limit": o.get("limit")})
+        return out
+
     def modify_stop(self, order_id, new_trigger):
         self.calls.append("modify_stop")
         if self._should_fail("modify_stop"):

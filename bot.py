@@ -255,6 +255,22 @@ class CupBot:
             log(f"  WARN  GTT book read failed for {sym}: {e}")
         return None
 
+    def _mark_gtt(self, order_id):
+        """Tell the broker an id is a GTT we adopted rather than placed.
+
+        GTTs use their own modify/cancel endpoints (a GTT id is rejected with code=-51
+        on the plain order endpoints). An adopted stop was never placed by this process,
+        so without this the broker would route its modify to the wrong endpoint and the
+        stop could never move.
+        """
+        fn = getattr(self.broker, "mark_gtt", None)
+        if fn is None or not order_id:
+            return
+        try:
+            fn(order_id)
+        except Exception as e:
+            log(f"  WARN  could not mark {order_id} as a GTT: {e}")
+
     def _alert(self, fn, *a, **k):
         if self.tracker is not None:
             self.tracker.on_alert(fn, *a, **k)
@@ -310,7 +326,12 @@ class CupBot:
 
     def _syms(self):
         s = {w["symbol"] for w in self.watchlist}
-        s |= {p["symbol"] for p in self.broker.positions()}
+        try:
+            s |= {p["symbol"] for p in self.broker.positions()}
+        except Exception as e:
+            # A failed snapshot must not abort the cycle — the watchlist still needs
+            # prices. _reconcile_live/_exit_pass handle the failure explicitly.
+            log(f"  WARN  positions() unavailable for the price fetch: {e}")
         return list(s)
 
     def cycle(self, allow_entries=True):
@@ -321,7 +342,14 @@ class CupBot:
             now_day = _today()
             if now_day != self._last_clock_day:
                 for ps in self.pos_state.values():
-                    ps["sell_stop_id"] = None
+                    # A DAY stop dies with the session, so its id is stale next morning.
+                    # A GTT does NOT — it rests at the broker until cancelled or filled.
+                    # Clearing a GTT's id made the bot forget a live stop, and with no id
+                    # to cancel, the gone-position guard below could not fire (live
+                    # 2026-11-10: SONACOMS 16 @873.5 was booked as sold @821.1 while its
+                    # GTT stayed active and the shares were never sold).
+                    if ps.get("stop_kind") != "gtt":
+                        ps["sell_stop_id"] = None
                 self._missed_today.clear()
                 self._traded_today.clear()
                 self._arm_fails.clear()
@@ -479,6 +507,7 @@ class CupBot:
                 self.pos_state[sym] = {"state": asdict(st),
                                        "sell_stop_id": str(gtt.get("id")),
                                        "stop_kind": "gtt"}
+                self._mark_gtt(gtt.get("id"))
                 log(f"  ADOPT {sym}: resting GTT {gtt.get('id')} @ {st.sl} already covers "
                     f"{p['qty']} — adopted as the stop, no duplicate placed")
                 continue
@@ -511,6 +540,40 @@ class CupBot:
             cnt = self._gone_since.get(sym, 0) + 1
             self._gone_since[sym] = cnt
             if cnt < self.gone_confirm_cycles:
+                continue
+            # Confirm with a FRESH read before acting. positions() has been observed to
+            # return a partial snapshot (a failed holdings() read used to drop every
+            # delivery position), and acting on one cancels a live stop and books an exit
+            # for shares that are still held (live 2026-11-10: SONACOMS 16 @873.5 booked
+            # as sold @821.1 while the GTT was still resting and the shares were held).
+            try:
+                if sym in {p["symbol"] for p in self.broker.positions()}:
+                    self._gone_since[sym] = 0
+                    continue
+            except Exception as e:
+                log(f"  WARN  {sym}: confirmation read failed ({e}) — keeping the position")
+                continue
+            # A resting GTT that still covers this position is PROOF the stop has not
+            # fired: shares cannot have been sold by a stop that is still live. So never
+            # fabricate an exit while one rests — that is exactly how the live 2026-11-10
+            # phantom exit orphaned SONACOMS 16 @873.5 (booked as sold @821.1 while its
+            # GTT stayed active and the shares were still held). Keep the position,
+            # re-adopt the GTT, and tell the owner; a human resolves a genuine mismatch.
+            gtt = self._existing_gtt_stop(sym, st.get("qty_remaining", 0))
+            if gtt is not None:
+                ps["sell_stop_id"] = str(gtt.get("id"))
+                ps["stop_kind"] = "gtt"
+                self._mark_gtt(gtt.get("id"))
+                st["sl"] = float(gtt.get("trigger") or st.get("sl", 0))
+                self._save()
+                if sym not in self._warned_foreign:
+                    self._warned_foreign.add(sym)
+                    log(f"  KEEP  {sym}: live GTT {gtt.get('id')} @ {gtt.get('trigger')} "
+                        f"still rests — the stop has not fired, so this is not an exit; "
+                        f"kept and re-adopted")
+                    self._alert("error", sym,
+                                f"missing from the broker snapshot but GTT "
+                                f"{gtt.get('id')} still rests — kept, not exited")
                 continue
             order_id = ps.get("sell_stop_id") or self._orphan_stops.get(sym)
             if order_id and not self._cancel_tolerant(order_id, sym):
@@ -851,12 +914,25 @@ class CupBot:
 
     # -- exit mgmt: run SL engine, trail the resting sell-stop, book partials --
     def _exit_pass(self, prices):
-        for pos in self.broker.positions():
+        try:
+            positions = self.broker.positions()
+        except Exception as e:
+            # Never let a failed snapshot starve exit management silently: alert and
+            # skip this pass rather than iterating an empty list as if flat.
+            log(f"  WARN  exit pass skipped: positions() unavailable: {e}")
+            self._alert("error", "ALL", f"exit pass: positions() failed: {e}")
+            return
+        for pos in positions:
             sym = pos["symbol"]
             ps = self.pos_state.get(sym)
             ltp = prices.get(sym)
             if not ps or ltp is None:
                 continue
+            # Self-heal the broker's GTT bookkeeping: a stop adopted before the routing
+            # existed (or restored from disk) is not recorded as a GTT, and would be
+            # modified through the plain order endpoint, which Fyers rejects with -51.
+            if ps.get("stop_kind") == "gtt" and ps.get("sell_stop_id"):
+                self._mark_gtt(ps["sell_stop_id"])
             self._traded_today.add((self.day, sym.upper()))
 
             # Detect a stop that vanished WITHOUT a qty change we'd otherwise
@@ -890,6 +966,7 @@ class CupBot:
                 if gtt is not None:
                     ps["sell_stop_id"] = str(gtt.get("id"))
                     ps["stop_kind"] = "gtt"
+                    self._mark_gtt(gtt.get("id"))
                     if gtt.get("trigger"):
                         ps["state"]["sl"] = float(gtt["trigger"])
                     log(f"  ADOPT {sym}: resting GTT {gtt.get('id')} re-adopted as the stop "
@@ -1022,7 +1099,8 @@ class CupBot:
             elif st.sl != prev_sl and ps.get("sell_stop_id"):
                 st.sl = align_tick(st.sl)
                 try:
-                    self._mutate(self.broker.modify_stop, ps["sell_stop_id"], st.sl)
+                    self._mutate(self.broker.modify_stop, ps["sell_stop_id"], st.sl,
+                                 st.qty_remaining)
                 except Exception as e:
                     # Alert BEFORE the state marks the stop missing — this is the
                     # gap the original flash-test branch had: a modify failure

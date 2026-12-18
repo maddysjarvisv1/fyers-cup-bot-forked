@@ -55,8 +55,10 @@ def _bot(double, state_path, price_map, watchlist=None, mode="LIVE", alerts=True
 # ---------------------------------------------------------------------------
 def test_live_place_sell_stop_none_is_failure(double, tmp_path):
     class NoneSellDouble(double.__class__):
-        def place_sell_stop(self, symbol, qty, trigger, order_tag="cupbot"):
-            self.calls.append("place_sell_stop")
+        # The protective-stop path is the GTT call now (bot._place_sell ->
+        # broker.place_sell_stop_gtt), so the falsy-id injection must target it.
+        def place_sell_stop_gtt(self, symbol, qty, trigger, order_tag="cupbot"):
+            self.calls.append("place_sell_stop_gtt")
             return None
 
     double = NoneSellDouble()
@@ -78,7 +80,7 @@ def test_two_symbol_reconcile_second_failure_persists_first(double, tmp_path):
            {"symbol": "B", "rim": 100, "trigger": 104, "qty": 100}]
     double.positions_map["A"] = {"qty": 100, "avg": 100.0}
     double.positions_map["B"] = {"qty": 100, "avg": 100.0}
-    double.fail_symbols["place_sell_stop"] = {"B"}
+    double.fail_symbols["place_sell_stop_gtt"] = {"B"}
     bot = _bot(double, tmp_path, {"A": 100.0, "B": 100.0}, watchlist=wl2)
 
     bot.cycle()   # must not raise — B's failure must not block A

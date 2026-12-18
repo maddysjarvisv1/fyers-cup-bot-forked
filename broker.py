@@ -72,7 +72,10 @@ class PaperBroker:
             # New session: DAY-validity stops would have been cancelled by the exchange.
             # Keep positions, cash, trades; expire resting orders.
             for o in self.s["orders"]:
-                if o["status"] == "pending":
+                # A DAY stop dies with the session; a GTT rests until cancelled or
+                # filled. Expiring a GTT here would leave the paper position naked
+                # overnight — the exact failure the live GTT switch fixed.
+                if o["status"] == "pending" and o.get("kind") != "GTT":
                     o["status"] = "expired"
                     o["expired_at"] = _now()
             self.s["day"] = _today()
@@ -87,12 +90,13 @@ class PaperBroker:
         return oid
 
     # ---- order placement (return order id) ----
-    def _place_stop(self, symbol, qty, trigger, side, order_tag="cupbot"):
+    def _place_stop(self, symbol, qty, trigger, side, order_tag="cupbot", kind="DAY"):
         oid = self._oid()
         self.s["orders"].append({
             "id": oid, "symbol": symbol.upper(), "qty": int(qty),
             "side": side, "type": "SL-M", "trigger": align_tick(trigger),
             "tag": order_tag, "status": "pending", "placed_at": _now(),
+            "kind": kind,
         })
         self._save()
         return oid
@@ -102,6 +106,33 @@ class PaperBroker:
 
     def place_sell_stop(self, symbol, qty, trigger, order_tag="cupbot"):
         return self._place_stop(symbol, qty, align_tick(trigger), "SELL", order_tag)
+
+    def place_sell_stop_gtt(self, symbol, qty, trigger, order_tag="cupbot"):
+        """Protective SELL stop that SURVIVES the daily close (GTT).
+
+        Mirrors LiveBroker.place_sell_stop_gtt. bot._place_sell() places every
+        protective stop through this call, so without it PAPER mode raised
+        AttributeError on every entry and could not open a position at all.
+        """
+        return self._place_stop(symbol, qty, align_tick(trigger), "SELL", order_tag,
+                                kind="GTT")
+
+    def gtt_stops(self, symbol=None):
+        """Resting GTT stops, normalised like LiveBroker.gtt_stops.
+
+        A standing SL lives in the GTT book, not the orderbook, so the bot reads this
+        before concluding a position has no stop.
+        """
+        out = []
+        for o in self.s["orders"]:
+            if o.get("kind") != "GTT" or o["status"] != "pending":
+                continue
+            if symbol is not None and o["symbol"] != str(symbol).upper():
+                continue
+            out.append({"id": o["id"], "symbol": o["symbol"], "side": o["side"],
+                        "qty": o["qty"], "trigger": o.get("trigger"),
+                        "limit": o.get("limit")})
+        return out
 
     def modify_stop(self, order_id, new_trigger):
         aligned = align_tick(new_trigger)
@@ -245,24 +276,50 @@ class LiveBroker:
         self.s.setdefault("ours", [])
         self._ob = None
         self._ob_at = 0.0
+        self._pos_cache = None
+        self._pos_at = 0.0
+        self._pos_last_count = 0
         self._warned_untagged = False
         self._save()
 
     def _save(self):
         json.dump(self.s, open(self.state_path, "w"), indent=2)
 
-    def _remember(self, order_id):
+    def _remember(self, order_id, kind=None):
         """Track ids we placed, so reconciliation still works if Fyers does not
-        echo orderTag back in the orderbook."""
+        echo orderTag back in the orderbook.
+
+        `kind="gtt"` records that the id is a GTT. GTTs use their own modify/cancel
+        endpoints — a GTT id is rejected with code=-51 "invalid order id" on the plain
+        order endpoints, which is why a GTT stop could never be moved.
+        """
         oid = str(order_id)
         if oid and oid not in self.s["ours"]:
             self.s["ours"].append(oid)
             self._save()
+        if kind == "gtt" and oid:
+            gtts = self.s.setdefault("gtt", [])
+            if oid not in gtts:
+                gtts.append(oid)
+                self._save()
         return oid
+
+    def _is_gtt(self, order_id):
+        return str(order_id) in set(self.s.get("gtt") or [])
+
+    def mark_gtt(self, order_id):
+        """Record an id as a GTT we did not place ourselves (adopted from the GTT book).
+
+        GTTs use their own modify/cancel endpoints; without this the broker would route
+        an adopted stop's modify to the plain order endpoint, which Fyers rejects with
+        code=-51 "invalid order id".
+        """
+        return self._remember(order_id, kind="gtt")
 
     # ---- orderbook cache ----
     def _invalidate(self):
         self._ob = None
+        self._pos_cache = None     # an order write can change positions
 
     def _orderbook(self):
         """Cached orderbook rows. Returns [] (or the stale cache) on a read
@@ -325,12 +382,31 @@ class LiveBroker:
         oid = str(res.get("id") or "")
         if not oid:
             raise RuntimeError(f"sell-gtt {symbol} returned no order id: {res}")
-        return self._remember(oid)
+        return self._remember(oid, kind="gtt")
 
-    def modify_stop(self, order_id, new_trigger):
-        r = self.c.modify_order(order_id, stop_price=align_tick(new_trigger))
+    def modify_stop(self, order_id, new_trigger, qty=None):
+        # A GTT id is rejected on the plain order-modify endpoint (code=-51 "invalid
+        # order id"); GTTs have their own endpoint, and that endpoint REQUIRES the leg
+        # qty. Routing on the recorded kind is what lets breakeven and trailing actually
+        # move a GTT-backed stop.
+        if self._is_gtt(order_id):
+            if not qty:
+                qty = self._gtt_qty(order_id)
+            r = self.c.modify_gtt(order_id, align_tick(new_trigger), qty=qty)
+        else:
+            r = self.c.modify_order(order_id, stop_price=align_tick(new_trigger))
         self._invalidate()
         return r
+
+    def _gtt_qty(self, order_id):
+        """The qty of a resting GTT, looked up by id (the modify endpoint needs it)."""
+        try:
+            for g in self.gtt_stops():
+                if str(g.get("id")) == str(order_id):
+                    return int(g.get("qty") or 0) or None
+        except Exception:
+            pass
+        return None
 
     def modify_stop_qty(self, order_id, new_qty, new_trigger, symbol=None, order_tag=None):
         """Shrink a resting stop's qty and trigger together, so the remainder is
@@ -369,7 +445,11 @@ class LiveBroker:
         return {"s": "ok", "id": new_id}
 
     def cancel(self, order_id):
-        r = self.c.cancel_order(order_id)
+        # GTT ids are not valid on the plain order-cancel endpoint (code=-51).
+        if self._is_gtt(order_id):
+            r = self.c.cancel_gtt(order_id)
+        else:
+            r = self.c.cancel_order(order_id)
         self._invalidate()
         return r
 
@@ -440,7 +520,36 @@ class LiveBroker:
         return fills
 
     # ---- queries ----
+    POSITIONS_TTL = 2.0     # seconds; one cycle reads the books once, not four times
+
     def positions(self):
+        """Live positions, merged from netPositions + the CNC holdings book.
+
+        Guarded against the Fyers holdings THROTTLE: when the endpoint is called too
+        often it answers s="ok" with NO rows. That empty answer is indistinguishable
+        from "you hold nothing", and reading it as one is what made a live position
+        vanish from the snapshot and get booked as an exit (live 2026-11-10: SONACOMS
+        16 @873.5 recorded as sold @821.1 while the shares were held and the GTT was
+        still resting). So: cache within a cycle, and if a read comes back empty right
+        after a non-empty one, retry once and then RAISE rather than report flat.
+        """
+        now = time.monotonic()
+        if self._pos_cache is not None and (now - self._pos_at) < self.POSITIONS_TTL:
+            return self._pos_cache
+        out = self._read_positions_once()
+        if not out and self._pos_last_count:
+            time.sleep(1.0)
+            out = self._read_positions_once()
+            if not out:
+                raise RuntimeError(
+                    "positions(): empty snapshot immediately after a non-empty one — "
+                    "the holdings endpoint is throttling; refusing to report flat")
+        self._pos_last_count = len(out)
+        self._pos_cache = out
+        self._pos_at = now
+        return out
+
+    def _read_positions_once(self):
         resp = self.c.positions()
         out = []
         seen = set()
@@ -457,10 +566,21 @@ class LiveBroker:
         # own state, and the protective stop is never re-placed after the day's stop
         # expires. Verified live 2026-11-06: SONACOMS-EQ 16 @873.5 was held in holdings
         # while positions() reported nothing for it.
-        try:
-            h = self.c.holdings()
-        except Exception:
-            h = None
+        #
+        # A FAILED holdings read must NOT be swallowed as "no holdings": doing that made
+        # every delivery position vanish from this snapshot, and the bot read the
+        # resulting empty list as an exit and acted on it (live 2026-11-10: SONACOMS
+        # 16 @873.5 was booked as sold @821.1 while the shares were still held and the
+        # protective GTT was still resting). Retry once, then raise — callers treat a
+        # failed snapshot as an error and skip cleanup rather than wiping state.
+        h = None
+        for attempt in (1, 2):
+            try:
+                h = self.c.holdings()
+                break
+            except Exception as e:
+                if attempt == 2:
+                    raise RuntimeError(f"holdings() unavailable: {e}") from e
         for x in ((h.get("holdings") or []) if isinstance(h, dict) else []):
             qty = self._int(x.get("quantity")) or self._int(x.get("remainingQuantity")) or 0
             if qty <= 0:

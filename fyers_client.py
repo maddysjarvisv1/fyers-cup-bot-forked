@@ -290,6 +290,43 @@ class FyersClient:
             return []
         return (r.get("orderBook") or []) if isinstance(r, dict) else []
 
+    def modify_gtt(self, order_id, trigger, limit=None, qty=None):
+        """Move a resting GTT stop to a new trigger.
+
+        WHY THIS EXISTS (verified live 2026-12-18): a GTT is NOT modifiable through
+        modify_order — Fyers rejects a GTT id there with code=-51 "invalid order id".
+        GTTs have their own endpoint (PATCH /gtt/orders/sync). Without this, every
+        breakeven and trailing update on a GTT-backed stop failed silently, so the stop
+        never moved off its original level (live: SONACOMS 16 @873.5 sat at its 821.1
+        stop while the position ran to +14%).
+        """
+        from broker import align_tick
+        trigger = align_tick(trigger)
+        if limit is None:
+            limit = align_tick(trigger * 0.985)     # 1.5% below, as at placement
+        limit = align_tick(limit)
+        if limit >= trigger:
+            raise FyersError(
+                f"modify-gtt {order_id}: limit {limit} must be BELOW trigger {trigger}")
+        leg = {"price": limit, "triggerPrice": trigger}
+        # The GTT endpoint REQUIRES the leg qty: omitting it is rejected with
+        # code=-50 "orderInfo.leg1.qty: Must be greater than or equal to 1".
+        if not qty or int(qty) < 1:
+            raise FyersError(f"modify-gtt {order_id}: qty is required (got {qty!r})")
+        leg["qty"] = int(qty)
+        res = self.fy.modify_gtt_order({"id": str(order_id),
+                                        "orderInfo": {"leg1": leg}})
+        if not isinstance(res, dict) or res.get("s") != "ok":
+            raise FyersError(f"modify-gtt {order_id} rejected: {res}")
+        return res
+
+    def cancel_gtt(self, order_id):
+        """Cancel a resting GTT stop. Same -51 problem as modify_gtt: a GTT id is not
+        valid on the plain order-cancel endpoint. Returns the RAW response (may carry
+        s="error") so the caller's best-effort tolerance logic works exactly as it does
+        for cancel_order."""
+        return self.fy.cancel_gtt_order({"id": str(order_id)})
+
     # ---- order placement (REAL money — use deliberately) ----
     def place_buy_stop(
         self,

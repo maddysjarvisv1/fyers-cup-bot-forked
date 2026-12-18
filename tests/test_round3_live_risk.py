@@ -177,7 +177,7 @@ def test_mutator_ok_and_cancel_ok_are_mode_aware():
 
 def test_modify_stop_none_result_alerts_and_marks_stop_missing(double, alert_log, tmp_path):
     class NoneModifyDouble(double.__class__):
-        def modify_stop(self, order_id, new_trigger):
+        def modify_stop(self, order_id, new_trigger, qty=None):
             self.calls.append("modify_stop")
             return None   # simulates a swallowed exception somewhere below us
 

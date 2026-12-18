@@ -133,7 +133,9 @@ class LiveBrokerDouble:
                         "limit": o.get("limit")})
         return out
 
-    def modify_stop(self, order_id, new_trigger):
+    def modify_stop(self, order_id, new_trigger, qty=None):
+        # qty is accepted for interface parity with LiveBroker.modify_stop: the GTT
+        # modify endpoint requires the leg qty, so the bot passes the remaining qty.
         self.calls.append("modify_stop")
         if self._should_fail("modify_stop"):
             raise RuntimeError(f"modify {order_id}: failed (s=error)")

@@ -146,6 +146,9 @@ class FakeFyers:
     def positions(self):
         return {"s": "ok", "netPositions": self._positions}
 
+    def holdings(self):
+        return {"s": "ok", "holdings": []}
+
     def place_sell_stop(self, symbol, qty, trigger, order_tag="cup"):
         self.placed.append(("SELL_STOP", symbol, qty, trigger, order_tag))
         return f"NEW{len(self.placed)}"

@@ -48,12 +48,12 @@ class _StubClient:
         self.holdings_ok = holdings_ok
 
     def positions(self):
-        return {"netPositions": []}
+        return {"s": "ok", "netPositions": []}
 
     def holdings(self):
         if not self.holdings_ok:
             raise RuntimeError("holdings timed out")
-        return {"holdings": [{"symbol": "NSE:SONACOMS-EQ", "quantity": 16,
+        return {"s": "ok", "holdings": [{"symbol": "NSE:SONACOMS-EQ", "quantity": 16,
                               "costPrice": 873.5}]}
 
 

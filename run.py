@@ -102,7 +102,7 @@ def _ensure_fresh_token(cfg):
         except Exception:
             stale = True
     if not stale:
-        return
+        return today
     have_totp = all(cfg.get(k) for k in ("FYERS_ID", "FYERS_TOTP_SECRET", "FYERS_PIN"))
     if not have_totp:
         if not os.path.exists("token.json"):
@@ -117,6 +117,16 @@ def _ensure_fresh_token(cfg):
     print("token.json is missing/stale — refreshing via TOTP auto-login...")
     auth.get_token_totp(cfg)   # raises auth.TotpLoginError on failure; never swallowed
     print("✓ token refreshed.")
+    # Read the date AFTER the refresh: the TOTP login can cross IST midnight,
+    # and returning the pre-refresh day would make the runner think a
+    # just-issued token is already stale (or vice versa).
+    return datetime.now(IST).strftime("%Y-%m-%d")
+
+
+def _token_session_current(loaded_token_date, now=None):
+    """The client keeps its startup token in memory; it expires at the IST day boundary."""
+    now = now or datetime.now(IST)
+    return loaded_token_date == now.strftime("%Y-%m-%d")
 
 
 def _funds_preflight(client):
@@ -186,7 +196,7 @@ def main():
               "Set CONFIRM_LIVE=YES in .env only when you truly intend real orders.")
         return
 
-    _ensure_fresh_token(cfg)
+    loaded_token_date = _ensure_fresh_token(cfg)
     client = FyersClient.from_files()        # needs token.json (see auth.py)
     watchlist = load_watchlist(allow_t2t=allow_t2t)
     momentum_path = env("MOMENTUM_WATCHLIST", "")      # e.g. momentum_candidates.csv; unset = cup only
@@ -231,6 +241,13 @@ def main():
     try:
         while True:
             if is_market_hours():
+                if not _token_session_current(loaded_token_date):
+                    message = ("loaded Fyers token expired at the IST day boundary; "
+                               "stopping before account reads or orders")
+                    print(message, flush=True)
+                    if alerts:
+                        notify.send(f"⚠️ [{tag}] {message}")
+                    return
                 try:
                     prices, fills = bot.cycle(allow_entries=is_entry_window())
                     npos = len(broker.positions())
@@ -261,14 +278,20 @@ def main():
     except KeyboardInterrupt:
         print("\nstopping…")
     finally:
-        r = broker.report()
-        print("\n=== REPORT ===")
-        print(f"mode {r.get('mode')} | realized P&L {r.get('realized_pnl')} | "
-              f"wins {r.get('sell_wins')} losses {r.get('sell_losses')} | "
-              f"open positions {len(r.get('open_positions', []))}")
-        if alerts:
-            notify.report(tag, r.get("realized_pnl", 0), r.get("sell_wins", 0),
-                          r.get("sell_losses", 0), r.get("open_positions", []))
+        # Never touch the account on the way out with a token the client loaded
+        # on an earlier IST day: report() reads positions() and would raise
+        # "Token is Invalid or Expired", turning a clean stop into a crash.
+        if not _token_session_current(loaded_token_date):
+            print("\n=== REPORT SKIPPED — loaded Fyers token is stale ===", flush=True)
+        else:
+            r = broker.report()
+            print("\n=== REPORT ===")
+            print(f"mode {r.get('mode')} | realized P&L {r.get('realized_pnl')} | "
+                  f"wins {r.get('sell_wins')} losses {r.get('sell_losses')} | "
+                  f"open positions {len(r.get('open_positions', []))}")
+            if alerts:
+                notify.report(tag, r.get("realized_pnl", 0), r.get("sell_wins", 0),
+                              r.get("sell_losses", 0), r.get("open_positions", []))
 
 
 if __name__ == "__main__":

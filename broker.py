@@ -549,8 +549,16 @@ class LiveBroker:
         self._pos_at = now
         return out
 
+    @staticmethod
+    def _require_ok_book(resp, name):
+        if isinstance(resp, dict) and resp.get("s") == "ok":
+            return resp
+        code = resp.get("code") if isinstance(resp, dict) else None
+        message = resp.get("message") if isinstance(resp, dict) else repr(resp)
+        raise RuntimeError(f"{name} unavailable: {message} (code {code})")
+
     def _read_positions_once(self):
-        resp = self.c.positions()
+        resp = self._require_ok_book(self.c.positions(), "positions()")
         out = []
         seen = set()
         for p in ((resp.get("netPositions") or []) if isinstance(resp, dict) else []):
@@ -581,7 +589,8 @@ class LiveBroker:
             except Exception as e:
                 if attempt == 2:
                     raise RuntimeError(f"holdings() unavailable: {e}") from e
-        for x in ((h.get("holdings") or []) if isinstance(h, dict) else []):
+        h = self._require_ok_book(h, "holdings()")
+        for x in (h.get("holdings") or []):
             qty = self._int(x.get("quantity")) or self._int(x.get("remainingQuantity")) or 0
             if qty <= 0:
                 continue
